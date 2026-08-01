@@ -119,8 +119,9 @@ def handle_init(args):
     print(f"Master file list load complete. Loaded: {total_loaded} files. Skipped: {total_skipped_dirs} directories.")
 
     # 5. Create migration run directory
-    timestamp = datetime.now().strftime("%Y%m%dT%H%M%S")
-    migration_dir = f"migrations/migration.{migration_id}.{timestamp}"
+    timestamp = datetime.utcnow().strftime("%Y%m%dT%H%M%S")
+    migrations_dir = os.environ.get("MIGRATIONS_DIR", "migrations")
+    migration_dir = os.path.join(migrations_dir, f"migration.{migration_id}.{timestamp}")
     os.makedirs(migration_dir, exist_ok=True)
     args.migration_dir = migration_dir
     print(f"Created migration directory: {migration_dir}")

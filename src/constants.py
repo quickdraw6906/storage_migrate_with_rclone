@@ -1,3 +1,5 @@
+import os
+
 DB_FILE = "cloud_files_migration.sqlite"
 METRIC_GENERATE_INTERVAL_SECONDS = 30
 LOG_SQL_LONG_WRITE_THRESHOLD_MS = 500
@@ -6,7 +8,7 @@ DEFAULT_PROCESSES = 1
 DEFAULT_LOG_LEVEL = 1
 DEFAULT_DEBUG_LEVEL = 1
 DEFAULT_MAX_JOB_RETRIES = 10
-MIGRATION_DIR_TEMPLATE = "migrations/migration.{migration_id}.{timestamp}"
+MIGRATION_DIR_TEMPLATE = os.path.join(os.environ.get("MIGRATIONS_DIR", "migrations"), "migration.{migration_id}.{timestamp}")
 JOB_DIR_TEMPLATE = "{migration_dir}/jobs/job_{job_id}"
 SEMEPHORE_HALT = "halt"
 SEMEPHORE_HALT_JOB_TEMPLATE = "halt__jobid__{job_id}"

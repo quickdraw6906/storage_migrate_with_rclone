@@ -22,12 +22,16 @@ def run_job(job_id: int, db_path: str, migration_dir: str, source: str, destinat
     pid = os.getpid()
     print(f"[{datetime_now_str()}] Job {job_id}: Spawned process (PID: {pid}).")
     
+    job_dir = const.JOB_DIR_TEMPLATE.format(migration_dir=migration_dir, job_id=job_id)
+    log_file_path = os.path.join(job_dir, "copy.log")
+
     # 1. Update job to transfering
     db.update_job(
         conn, 
         job_id, 
         status='transfering', 
         started_at=datetime_now_str(), 
+        log_filepath=log_file_path,
         completed_at=None, 
         halted_at=None, 
         aborted_at=None, 
@@ -44,7 +48,6 @@ def run_job(job_id: int, db_path: str, migration_dir: str, source: str, destinat
     tries = job_row['tries'] if job_row else 1
     migration_id = job_row['migration_id'] if job_row else None
     
-    job_dir = const.JOB_DIR_TEMPLATE.format(migration_dir=migration_dir, job_id=job_id)
     tmp_dir = os.path.join(job_dir, "tmp")
     aborted_dir = os.path.join(job_dir, "aborted")
     os.makedirs(tmp_dir, exist_ok=True)
@@ -72,7 +75,6 @@ def run_job(job_id: int, db_path: str, migration_dir: str, source: str, destinat
     # 5. Build rclone command
     source_path = get_rclone_command_path(source)
     dest_path = get_rclone_command_path(destination)
-    log_file_path = os.path.join(job_dir, "copy.log")
     error_log_path = os.path.join(job_dir, "copy_errorlog.log")
     
     # Ensure log files exist and preserve contents across retries
@@ -93,19 +95,24 @@ def run_job(job_id: int, db_path: str, migration_dir: str, source: str, destinat
         "--log-level", rclone_log_level,
         "--stats-log-level", rclone_stats_level,
         "--error", error_log_path,
-        "--cache-chunk-total-size", "100Gi",
+        "--cache-chunk-total-size", "10Gi",
         "--cache-tmp-upload-path", tmp_dir,
         "--multi-thread-streams", "1",
         "-u",
         "--files-from", files_txt_path,
+        "--no-check-dest",
+        "-v -v -v",
         source_path, dest_path
     ]
     
     cmd_str = " ".join(cmd)
     db.update_job(conn, job_id, rclone_command=cmd_str)
     
-    # 6. Bulk update job_file started_at
-    cursor = conn.execute("UPDATE job_file SET started_at = ?, updated_at = CURRENT_TIMESTAMP WHERE job_id = ?", (datetime_now_str(), job_id))
+    # 6. Bulk update job_file started_at and status
+    cursor = conn.execute(
+        "UPDATE job_file SET started_at = ?, status = 'started', updated_at = CURRENT_TIMESTAMP WHERE job_id = ? AND completed_at IS NULL",
+        (datetime_now_str(), job_id)
+    )
     
     # Spawn subprocess
     process = subprocess.Popen(
@@ -296,7 +303,7 @@ def run_job(job_id: int, db_path: str, migration_dir: str, source: str, destinat
 
 def datetime_now_str(file_safe=False) -> str:
     fmt = "%Y%m%dT%H%M%S" if file_safe else "%Y-%m-%d %H:%M:%S"
-    return datetime.now().strftime(fmt)
+    return datetime.utcnow().strftime(fmt)
 
 def shutil_move_safe(src, dst):
     try:

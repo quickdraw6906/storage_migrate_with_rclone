@@ -2,6 +2,7 @@ import os
 import shutil
 import unittest
 import csv
+import time
 from argparse import Namespace
 from src.db import create_database, get_connection, get_active_migration, get_pending_job_files, update_job_file
 from src.commands.init import handle_init
@@ -16,11 +17,9 @@ class TestInitPartition(unittest.TestCase):
         if os.path.exists(self.db_path):
             os.remove(self.db_path)
             
-        # Clean up any leftover test migrations from previous runs
-        if os.path.exists("migrations"):
-            for d in os.listdir("migrations"):
-                if d.startswith("migration.1.") or d.startswith("migration.2."):
-                    shutil.rmtree(os.path.join("migrations", d), ignore_errors=True)
+        self.temp_migrations_dir = f"tmp/test_migrations_init_part_{int(time.time())}"
+        os.environ["MIGRATIONS_DIR"] = self.temp_migrations_dir
+        os.makedirs(self.temp_migrations_dir, exist_ok=True)
             
         # Create a mock CSV file list
         with open(self.master_list, 'w', newline='', encoding='utf-8') as f:
@@ -40,10 +39,10 @@ class TestInitPartition(unittest.TestCase):
                 pass
         if os.path.exists(self.master_list):
             os.remove(self.master_list)
-        if os.path.exists("migrations"):
-            for d in os.listdir("migrations"):
-                if d.startswith("migration.1.") or d.startswith("migration.2."):
-                    shutil.rmtree(os.path.join("migrations", d), ignore_errors=True)
+        if os.path.exists(self.temp_migrations_dir):
+            shutil.rmtree(self.temp_migrations_dir, ignore_errors=True)
+        if "MIGRATIONS_DIR" in os.environ:
+            del os.environ["MIGRATIONS_DIR"]
 
     def test_init_and_partition(self):
         args = Namespace(
@@ -69,7 +68,7 @@ class TestInitPartition(unittest.TestCase):
         self.assertEqual(active['max_job_retries'], 5)
         
         # Verify migration folder exists
-        matching = [d for d in os.listdir("migrations") if d.startswith(f"migration.{active['id']}.")]
+        matching = [d for d in os.listdir(self.temp_migrations_dir) if d.startswith(f"migration.{active['id']}.")]
         self.assertEqual(len(matching), 1)
         
         # Verify skipped directories and loaded files

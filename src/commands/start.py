@@ -89,17 +89,23 @@ def handle_start(args):
         sys.exit(1)
         
     # Locate migration directory
+    migrations_dir = os.environ.get("MIGRATIONS_DIR", "migrations")
     migration_dir = None
-    if os.path.exists("migrations"):
-        for d in os.listdir("migrations"):
+    if os.path.exists(migrations_dir):
+        matching_dirs = []
+        for d in os.listdir(migrations_dir):
             if d.startswith(f"migration.{migration_id}."):
-                migration_dir = os.path.join("migrations", d)
-                break
+                full_path = os.path.join(migrations_dir, d)
+                if os.path.isdir(full_path):
+                    matching_dirs.append(d)
+        if matching_dirs:
+            matching_dirs.sort()
+            migration_dir = os.path.join(migrations_dir, matching_dirs[-1])
                 
     if not migration_dir:
         # Fallback if directory name not found (create one)
-        timestamp = datetime.now().strftime("%Y%m%dT%H%M%S")
-        migration_dir = f"migrations/migration.{migration_id}.{timestamp}"
+        timestamp = datetime.utcnow().strftime("%Y%m%dT%H%M%S")
+        migration_dir = os.path.join(migrations_dir, f"migration.{migration_id}.{timestamp}")
         os.makedirs(migration_dir, exist_ok=True)
         
     print(f"Logs directory: {migration_dir}")
@@ -246,14 +252,6 @@ def handle_start(args):
             cmd_str = " ".join(cmd)
             print(f"DRY RUN (Job {job_id}): {cmd_str}")
             db.update_job(conn, job_id, rclone_command=cmd_str, status='queued')
-        db.update_migration(
-            conn, 
-            migration_id, 
-            restarted_at=datetime_now_str(),
-            failed_at=None,
-            halted_at=None,
-            failed_reason=None
-        )
         conn.close()
         print("Dry run processing complete.")
         return
@@ -272,14 +270,35 @@ def handle_start(args):
             return
 
     db.clear_semephores(conn)
-    db.update_migration(
-        conn, 
-        migration_id, 
-        restarted_at=datetime_now_str(),
-        failed_at=None,
-        halted_at=None,
-        failed_reason=None
-    )
+    
+    # Check if started_at is NULL in the database
+    migration_row = conn.execute("SELECT started_at FROM migration WHERE id = ?", (migration_id,)).fetchone()
+    db_started_at = migration_row['started_at'] if migration_row else None
+    now_utc = datetime_now_str()
+
+    if db_started_at is None:
+        db.update_migration(
+            conn, 
+            migration_id, 
+            restarted_at=now_utc,
+            failed_at=None,
+            halted_at=None,
+            failed_reason=None
+        )
+        db.update_migration(
+            conn,
+            migration_id,
+            started_at=now_utc
+        )
+    else:
+        db.update_migration(
+            conn, 
+            migration_id, 
+            restarted_at=now_utc,
+            failed_at=None,
+            halted_at=None,
+            failed_reason=None
+        )
     
     # Reset any orphaned jobs stuck in 'spawning' or 'transfering' state from a previous run back to 'queued'
     conn.execute(

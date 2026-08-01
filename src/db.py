@@ -266,8 +266,8 @@ def insert_job(conn, migration_id: int, is_dryrun: int = 0) -> int:
     def _action(cursor):
         cursor.execute(
             """
-            INSERT INTO job (migration_id, is_dryrun, status)
-            VALUES (?, ?, 'created')
+            INSERT INTO job (migration_id, is_dryrun, status, log_filepath)
+            VALUES (?, ?, 'created', '')
             """,
             (migration_id, is_dryrun)
         )

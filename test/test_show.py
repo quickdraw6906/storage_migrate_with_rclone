@@ -3,6 +3,7 @@ import sys
 import shutil
 import unittest
 import csv
+import time
 import io
 from argparse import Namespace
 from src.db import create_database, get_connection, insert_job, bulk_insert_job_files, update_job_file
@@ -18,11 +19,9 @@ class TestShowCommand(unittest.TestCase):
         if os.path.exists(self.db_path):
             os.remove(self.db_path)
             
-        # Clean up any leftover test migrations from previous runs
-        if os.path.exists("migrations"):
-            for d in os.listdir("migrations"):
-                if d.startswith("migration.1.") or d.startswith("migration.2."):
-                    shutil.rmtree(os.path.join("migrations", d), ignore_errors=True)
+        self.temp_migrations_dir = f"tmp/test_migrations_show_{int(time.time())}"
+        os.environ["MIGRATIONS_DIR"] = self.temp_migrations_dir
+        os.makedirs(self.temp_migrations_dir, exist_ok=True)
             
         # Create a mock CSV file list
         with open(self.master_list, 'w', newline='', encoding='utf-8') as f:
@@ -40,10 +39,10 @@ class TestShowCommand(unittest.TestCase):
                 pass
         if os.path.exists(self.master_list):
             os.remove(self.master_list)
-        if os.path.exists("migrations"):
-            for d in os.listdir("migrations"):
-                if d.startswith("migration.1.") or d.startswith("migration.2."):
-                    shutil.rmtree(os.path.join("migrations", d), ignore_errors=True)
+        if os.path.exists(self.temp_migrations_dir):
+            shutil.rmtree(self.temp_migrations_dir, ignore_errors=True)
+        if "MIGRATIONS_DIR" in os.environ:
+            del os.environ["MIGRATIONS_DIR"]
 
     def test_show_command_output(self):
         args_init = Namespace(

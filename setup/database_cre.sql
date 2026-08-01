@@ -47,7 +47,7 @@ CREATE TABLE migration (
         )
     ),
     max_job_retries INT NOT NULL DEFAULT 10,
-    started_at VARCHAR NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    started_at VARCHAR,
     restarted_at VARCHAR,
     failed_at VARCHAR,
     failed_reason VARCHAR,
@@ -82,6 +82,7 @@ CREATE TABLE job (
     ),
     tries INTEGER NOT NULL DEFAULT 0,
     rclone_command VARCHAR,
+    log_filepath VARCHAR NOT NULL,
     started_at VARCHAR,
     restarted_at VARCHAR,
     completed_at VARCHAR,
@@ -105,6 +106,7 @@ CREATE TABLE job_file (
     status VARCHAR NOT NULL DEFAULT 'created' CHECK (
         status IN (
             'created',
+            'started',
             'transfering',
             -- Spawned off and process running
             'halted',

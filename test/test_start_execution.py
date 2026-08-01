@@ -12,6 +12,7 @@ from src.commands.start import handle_start
 from src.commands.status import handle_status
 from src.commands.abort import handle_abort
 from src.commands.halt import handle_halt
+from unittest.mock import patch
 
 class TestStartExecution(unittest.TestCase):
     def setUp(self):
@@ -20,6 +21,10 @@ class TestStartExecution(unittest.TestCase):
         self.temp_bin_dir = os.path.abspath(f"tmp/test_bin_{int(time.time())}")
         self.mock_rclone_script = os.path.abspath(f"tmp/mock_rclone_{int(time.time())}.py")
         os.makedirs(os.path.dirname(self.db_path), exist_ok=True)
+        
+        self.temp_migrations_dir = f"tmp/test_migrations_start_exe_{int(time.time())}"
+        os.environ["MIGRATIONS_DIR"] = self.temp_migrations_dir
+        os.makedirs(self.temp_migrations_dir, exist_ok=True)
         
         # Cleanup
         if os.path.exists(self.db_path):
@@ -121,6 +126,10 @@ if __name__ == "__main__":
             shutil.rmtree(self.temp_bin_dir)
         if os.path.exists(self.mock_rclone_script):
             os.remove(self.mock_rclone_script)
+        if os.path.exists(self.temp_migrations_dir):
+            shutil.rmtree(self.temp_migrations_dir, ignore_errors=True)
+        if "MIGRATIONS_DIR" in os.environ:
+            del os.environ["MIGRATIONS_DIR"]
 
     def test_dry_run_execution(self):
         # 1. Init
@@ -283,6 +292,124 @@ if __name__ == "__main__":
         )
         with self.assertRaises(SystemExit):
             handle_start(args_start)
+
+    @patch('subprocess.Popen')
+    def test_job_file_status_becomes_started_before_rclone(self, mock_popen):
+        import unittest.mock
+        from src.job_runner import run_job
+        from src.db import create_database, insert_migration, insert_job, bulk_insert_files, bulk_insert_job_files
+        
+        create_database(self.db_path)
+        m_id = insert_migration(get_connection(self.db_path), "paths.txt", "dropbox", "drive", 1, 10)
+        job_id = insert_job(get_connection(self.db_path), m_id)
+        
+        bulk_insert_files(get_connection(self.db_path), [
+            (m_id, "folder/file_started.txt", "file_started.txt", "folder", "2026-07-18", 100),
+        ])
+        
+        conn = get_connection(self.db_path)
+        cursor = conn.execute("SELECT id FROM file WHERE filepath = 'folder/file_started.txt'")
+        file_id = cursor.fetchone()['id']
+        
+        bulk_insert_job_files(conn, [
+            (job_id, file_id, "folder/file_started.txt", "folder/file_started.txt")
+        ])
+        
+        # Verify initial status is 'created' and log_filepath is ''
+        row = conn.execute("SELECT status FROM job_file WHERE job_id = ?", (job_id,)).fetchone()
+        self.assertEqual(row['status'], 'created')
+        
+        row_job = conn.execute("SELECT log_filepath FROM job WHERE id = ?", (job_id,)).fetchone()
+        self.assertEqual(row_job['log_filepath'], '')
+        conn.close()
+        
+        # Create a mock process
+        mock_proc = unittest.mock.MagicMock()
+        mock_proc.poll.return_value = 0  # immediately exit
+        mock_proc.pid = 99999
+        
+        # In mock_popen, check that job_file status has transitioned to 'started' and job.log_filepath is set
+        def check_db_state(*args, **kwargs):
+            check_conn = get_connection(self.db_path)
+            chk_row = check_conn.execute("SELECT status, started_at FROM job_file WHERE job_id = ?", (job_id,)).fetchone()
+            self.assertEqual(chk_row['status'], 'started')
+            self.assertIsNotNone(chk_row['started_at'])
+            
+            chk_row_job = check_conn.execute("SELECT log_filepath FROM job WHERE id = ?", (job_id,)).fetchone()
+            self.assertTrue(chk_row_job['log_filepath'].endswith("copy.log"))
+            
+            check_conn.close()
+            return mock_proc
+            
+        mock_popen.side_effect = check_db_state
+        
+        # Create a dummy migrations dir structure
+        migration_dir = f"tmp/test_mig_dir_{int(time.time())}"
+        job_dir = f"{migration_dir}/jobs/job_{job_id}"
+        os.makedirs(job_dir, exist_ok=True)
+        
+        # Write empty log files so runner doesn't fail
+        with open(os.path.join(job_dir, "copy.log"), 'w') as f:
+            pass
+            
+        try:
+            # Run the job runner function
+            run_job(
+                job_id=job_id,
+                db_path=self.db_path,
+                migration_dir=migration_dir,
+                source="dropbox",
+                destination="drive",
+                retries=1,
+                is_dryrun=0
+            )
+        finally:
+            if os.path.exists(migration_dir):
+                shutil.rmtree(migration_dir)
+
+    def test_latest_migration_dir_selected(self):
+        # 1. Initialize
+        args_init = Namespace(
+            db_path=self.db_path,
+            source="dropbox",
+            destination="drive",
+            master_file_list=self.master_list,
+            processes=1,
+            verbose=False,
+            max_job_retries=3,
+            force=False
+        )
+        handle_init(args_init)
+
+        # There should be exactly one migration directory now. Let's find it.
+        dirs = [d for d in os.listdir(self.temp_migrations_dir) if d.startswith("migration.1.")]
+        self.assertEqual(len(dirs), 1)
+        original_dir_name = dirs[0] # e.g. migration.1.20260801T220840
+
+        # 2. Manually create an older directory to test sorting
+        older_dir_name = "migration.1.20260801T000000"
+        os.makedirs(os.path.join(self.temp_migrations_dir, older_dir_name), exist_ok=True)
+
+        # 3. Dry Run Start
+        args_start = Namespace(
+            db_path=self.db_path,
+            processes=1,
+            retries=3,
+            is_dry_run=True,
+            tail_method=None
+        )
+        handle_start(args_start)
+
+        # 4. Verify that the selected directory is the newest one (original_dir_name), not the older one
+        conn = get_connection(self.db_path)
+        cursor = conn.execute("SELECT rclone_command FROM job LIMIT 1")
+        row = cursor.fetchone()
+        rclone_command = row['rclone_command']
+        conn.close()
+
+        # The command should contain the newer path, not the older one
+        self.assertIn(original_dir_name, rclone_command)
+        self.assertNotIn(older_dir_name, rclone_command)
 
 if __name__ == "__main__":
     unittest.main()
