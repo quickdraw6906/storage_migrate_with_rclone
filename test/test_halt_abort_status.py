@@ -4,7 +4,7 @@ import sys
 import io
 import time
 from argparse import Namespace
-from src.db import create_database, get_connection, insert_migration, insert_job, check_semephore, insert_metric, bulk_insert_files, bulk_insert_job_files, update_job
+from src.db import create_database, get_connection, insert_migration, insert_job, check_semephore, insert_metric, bulk_insert_files, bulk_insert_job_files, update_job, halt_uncompleted_jobs
 from src.commands.halt import handle_halt
 from src.commands.abort import handle_abort
 from src.commands.status import handle_status
@@ -43,6 +43,28 @@ class TestHaltAbortStatus(unittest.TestCase):
         # Create job
         job_id = insert_job(self.conn, m_id)
         
+        # Add files & job_files
+        bulk_insert_files(self.conn, [
+            (m_id, "file1.txt", "file1.txt", "", "2026-07-18", 10485760),
+            (m_id, "file2.txt", "file2.txt", "", "2026-07-18", 20971520),
+        ])
+        cursor = self.conn.execute("SELECT id FROM file")
+        file_ids = [row[0] for row in cursor.fetchall()]
+        
+        bulk_insert_job_files(self.conn, [
+            (job_id, file_ids[0], "file1.txt", "file1.txt"),
+            (job_id, file_ids[1], "file2.txt", "file2.txt"),
+        ])
+        
+        # Set them to started
+        from src.db import start_job_files
+        start_job_files(self.conn, job_id, "2026-08-01T22:00:00")
+        
+        # Check their status is 'started'
+        cursor_jf = self.conn.execute("SELECT status FROM job_file WHERE job_id = ?", (job_id,))
+        for row in cursor_jf.fetchall():
+            self.assertEqual(row['status'], 'started')
+        
         args = Namespace(db_path=self.db_path)
         handle_abort(args)
         
@@ -59,8 +81,76 @@ class TestHaltAbortStatus(unittest.TestCase):
         self.assertIsNotNone(j_row['halted_at'])
         self.assertIsNotNone(j_row['aborted_at'])
         
+        # Verify job_file states
+        cursor_jf = self.conn.execute("SELECT status, halted_at, aborted_at FROM job_file WHERE job_id = ?", (job_id,))
+        for row in cursor_jf.fetchall():
+            self.assertEqual(row['status'], 'halted')
+            self.assertIsNotNone(row['halted_at'])
+            self.assertIsNotNone(row['aborted_at'])
+        
         # Verify semaphore inserted
         self.assertTrue(check_semephore(self.conn, ["halt"]))
+
+    def test_halt_uncompleted_jobs_with_abort(self):
+        m_id = insert_migration(self.conn, "paths.txt", "dropbox", "drive", 1, 5)
+        job_id = insert_job(self.conn, m_id)
+        
+        # Add files & job_files
+        bulk_insert_files(self.conn, [
+            (m_id, "file1.txt", "file1.txt", "", "2026-07-18", 10485760),
+        ])
+        cursor = self.conn.execute("SELECT id FROM file")
+        file_ids = [row[0] for row in cursor.fetchall()]
+        
+        bulk_insert_job_files(self.conn, [
+            (job_id, file_ids[0], "file1.txt", "file1.txt"),
+        ])
+        
+        from src.db import start_job_files
+        start_job_files(self.conn, job_id, "2026-08-01T22:00:00")
+        
+        # Call halt_uncompleted_jobs with is_abort=True
+        halt_uncompleted_jobs(self.conn, m_id, is_abort=True)
+        
+        cursor_job = self.conn.execute("SELECT status, halted_at, aborted_at FROM job WHERE id = ?", (job_id,))
+        j_row = cursor_job.fetchone()
+        self.assertEqual(j_row['status'], 'halted')
+        self.assertIsNotNone(j_row['halted_at'])
+        self.assertIsNotNone(j_row['aborted_at'])
+        
+        cursor_jf = self.conn.execute("SELECT status, halted_at, aborted_at FROM job_file WHERE job_id = ?", (job_id,))
+        jf_row = cursor_jf.fetchone()
+        self.assertEqual(jf_row['status'], 'halted')
+        self.assertIsNotNone(jf_row['halted_at'])
+        self.assertIsNotNone(jf_row['aborted_at'])
+
+    def test_halt_uncompleted_old_jobs(self):
+        from src.db import halt_uncompleted_old_jobs, start_job_files
+        m_id = insert_migration(self.conn, "paths.txt", "dropbox", "drive", 1, 5)
+        job_id = insert_job(self.conn, m_id)
+        update_job(self.conn, job_id, status='transfering')
+        
+        bulk_insert_files(self.conn, [
+            (m_id, "file1.txt", "file1.txt", "", "2026-07-18", 10485760),
+        ])
+        cursor = self.conn.execute("SELECT id FROM file")
+        file_id = cursor.fetchone()[0]
+        
+        bulk_insert_job_files(self.conn, [
+            (job_id, file_id, "file1.txt", "file1.txt"),
+        ])
+        
+        start_job_files(self.conn, job_id, "2026-08-01T22:00:00")
+        
+        halt_uncompleted_old_jobs(self.conn, m_id)
+        
+        cursor_job = self.conn.execute("SELECT status FROM job WHERE id = ?", (job_id,))
+        self.assertEqual(cursor_job.fetchone()['status'], 'halted')
+        
+        cursor_jf = self.conn.execute("SELECT status, halted_at FROM job_file WHERE job_id = ?", (job_id,))
+        jf_row = cursor_jf.fetchone()
+        self.assertEqual(jf_row['status'], 'halted')
+        self.assertIsNotNone(jf_row['halted_at'])
 
     def test_status(self):
         # Create migration and jobs

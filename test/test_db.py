@@ -25,6 +25,7 @@ from src.db import (
     check_semephore,
     clear_semephores,
     insert_metric,
+    halt_uncompleted_old_jobs,
 )
 
 class TestDatabaseLayer(unittest.TestCase):
@@ -194,6 +195,44 @@ class TestDatabaseLayer(unittest.TestCase):
         t.join(timeout=2.0)
         self.assertEqual(len(m_id), 1)
         self.assertIsInstance(m_id[0], int)
+
+    def test_halt_uncompleted_old_jobs(self):
+        m_id = insert_migration(self.conn, "paths.txt", "dropbox", "drive", 1, 10)
+        
+        # Insert a job in 'queued' state
+        job1 = insert_job(self.conn, m_id)
+        update_job(self.conn, job1, status="queued")
+        
+        # Insert a job in 'spawning' state
+        job2 = insert_job(self.conn, m_id)
+        update_job(self.conn, job2, status="spawning")
+        
+        # Insert a job in 'transfering' state
+        job3 = insert_job(self.conn, m_id)
+        update_job(self.conn, job3, status="transfering")
+        
+        # Insert a job in 'completed' state (should NOT be modified)
+        job4 = insert_job(self.conn, m_id)
+        update_job(self.conn, job4, status="completed")
+        
+        # Call halt_uncompleted_old_jobs
+        halt_uncompleted_old_jobs(self.conn, m_id)
+        
+        # Verify job statuses
+        cursor = self.conn.execute("SELECT id, status, halted_at FROM job WHERE migration_id = ? ORDER BY id", (m_id,))
+        jobs = {row['id']: (row['status'], row['halted_at']) for row in cursor.fetchall()}
+        
+        self.assertEqual(jobs[job1][0], "halted")
+        self.assertIsNotNone(jobs[job1][1])
+        
+        self.assertEqual(jobs[job2][0], "halted")
+        self.assertIsNotNone(jobs[job2][1])
+        
+        self.assertEqual(jobs[job3][0], "halted")
+        self.assertIsNotNone(jobs[job3][1])
+        
+        self.assertEqual(jobs[job4][0], "completed")
+        self.assertIsNone(jobs[job4][1])
 
 if __name__ == "__main__":
     unittest.main()

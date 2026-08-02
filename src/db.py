@@ -252,6 +252,17 @@ def abort_migration(conn, migration_id: int):
         )
         cursor.execute(
             """
+            UPDATE job_file
+            SET status = 'halted', halted_at = CURRENT_TIMESTAMP, aborted_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP
+            WHERE completed_at IS NULL AND failed_at IS NULL
+            AND job_id IN (
+                SELECT id FROM job WHERE migration_id = ?
+            )
+            """,
+            (migration_id,)
+        )
+        cursor.execute(
+            """
             UPDATE job
             SET halted_at = CURRENT_TIMESTAMP, aborted_at = CURRENT_TIMESTAMP, status = 'halted', updated_at = CURRENT_TIMESTAMP
             WHERE migration_id = ? AND completed_at IS NULL
@@ -399,62 +410,159 @@ def bulk_insert_files(conn, rows: List[Tuple[int, str, str, str, str, int]]):
         )
     run_write_transaction(conn, _action)
 
-def get_bucket_assignments(conn, migration_id: int, num_buckets: int, exclude_migration_id: Optional[int] = None) -> List[sqlite3.Row]:
+def get_bucket_assignments(conn, migration_id: int, num_buckets: int, exclude_migration_id: Optional[int] = None, status_filter: Optional[List[str]] = None) -> List[sqlite3.Row]:
     """
     Partitions remaining files into N equal-size buckets based on cumulative size.
     Prevents division-by-zero if no files remain.
     """
     ex_id = exclude_migration_id if exclude_migration_id is not None else migration_id
     
-    cursor = conn.execute(
-        """
-        SELECT SUM(size_bytes_source) FROM file 
-        WHERE migration_id = ? AND filepath NOT IN (
-            SELECT jf.source_filepath FROM job_file jf
-            JOIN job j ON jf.job_id = j.id
-            WHERE j.migration_id = ? AND jf.completed_at IS NOT NULL
+    if status_filter:
+        if status_filter == ['!=completed']:
+            sum_query = """
+                SELECT SUM(size_bytes_source) FROM file 
+                WHERE migration_id = ? AND id IN (
+                    SELECT jf.file_id FROM job_file jf
+                    JOIN job j ON jf.job_id = j.id
+                    WHERE j.migration_id = ? AND jf.status != 'completed'
+                )
+            """
+            cursor = conn.execute(sum_query, (migration_id, ex_id))
+        else:
+            placeholders = ", ".join("?" for _ in status_filter)
+            sum_query = f"""
+                SELECT SUM(size_bytes_source) FROM file 
+                WHERE migration_id = ? AND id IN (
+                    SELECT jf.file_id FROM job_file jf
+                    JOIN job j ON jf.job_id = j.id
+                    WHERE j.migration_id = ? AND jf.status IN ({placeholders})
+                )
+            """
+            cursor = conn.execute(sum_query, [migration_id, ex_id] + status_filter)
+    else:
+        cursor = conn.execute(
+            """
+            SELECT SUM(size_bytes_source) FROM file 
+            WHERE migration_id = ? AND filepath NOT IN (
+                SELECT jf.source_filepath FROM job_file jf
+                JOIN job j ON jf.job_id = j.id
+                WHERE j.migration_id = ? AND jf.completed_at IS NOT NULL
+            )
+            """,
+            (migration_id, ex_id)
         )
-        """,
-        (migration_id, ex_id)
-    )
+        
     row = cursor.fetchone()
     grand_total = row[0] if row and row[0] is not None else 0
     if grand_total == 0:
         return []
         
-    sql = """
-    WITH total_calc AS (
-        SELECT SUM(size_bytes_source) AS grand_total FROM file
-        WHERE migration_id = ? AND filepath NOT IN (
-            SELECT jf.source_filepath FROM job_file jf
-            JOIN job j ON jf.job_id = j.id
-            WHERE j.migration_id = ? AND jf.completed_at IS NOT NULL
+    if status_filter:
+        if status_filter == ['!=completed']:
+            sql = """
+            WITH total_calc AS (
+                SELECT SUM(size_bytes_source) AS grand_total FROM file
+                WHERE migration_id = ? AND id IN (
+                    SELECT jf.file_id FROM job_file jf
+                    JOIN job j ON jf.job_id = j.id
+                    WHERE j.migration_id = ? AND jf.status != 'completed'
+                )
+            ),
+            running_totals AS (
+                SELECT 
+                    f.id AS file_id,
+                    f.basename,
+                    f.path,
+                    f.size_bytes_source,
+                    SUM(f.size_bytes_source) OVER (ORDER BY f.size_bytes_source, f.path, f.basename) AS running_total
+                FROM file f
+                WHERE f.migration_id = ? AND f.id IN (
+                    SELECT jf.file_id FROM job_file jf
+                    JOIN job j ON jf.job_id = j.id
+                    WHERE j.migration_id = ? AND jf.status != 'completed'
+                )
+            )
+            SELECT 
+                file_id,
+                basename,
+                path,
+                size_bytes_source,
+                MIN(? - 1, CAST((running_total * ?) / total_calc.grand_total AS INT)) AS bucket
+            FROM running_totals
+            CROSS JOIN total_calc
+            """
+            cursor = conn.execute(sql, (migration_id, ex_id, migration_id, ex_id, num_buckets, num_buckets))
+        else:
+            placeholders = ", ".join("?" for _ in status_filter)
+            sql = f"""
+            WITH total_calc AS (
+                SELECT SUM(size_bytes_source) AS grand_total FROM file
+                WHERE migration_id = ? AND id IN (
+                    SELECT jf.file_id FROM job_file jf
+                    JOIN job j ON jf.job_id = j.id
+                    WHERE j.migration_id = ? AND jf.status IN ({placeholders})
+                )
+            ),
+            running_totals AS (
+                SELECT 
+                    f.id AS file_id,
+                    f.basename,
+                    f.path,
+                    f.size_bytes_source,
+                    SUM(f.size_bytes_source) OVER (ORDER BY f.size_bytes_source, f.path, f.basename) AS running_total
+                FROM file f
+                WHERE f.migration_id = ? AND f.id IN (
+                    SELECT jf.file_id FROM job_file jf
+                    JOIN job j ON jf.job_id = j.id
+                    WHERE j.migration_id = ? AND jf.status IN ({placeholders})
+                )
+            )
+            SELECT 
+                file_id,
+                basename,
+                path,
+                size_bytes_source,
+                MIN(? - 1, CAST((running_total * ?) / total_calc.grand_total AS INT)) AS bucket
+            FROM running_totals
+            CROSS JOIN total_calc
+            """
+            params = [migration_id, ex_id] + status_filter + [migration_id, ex_id] + status_filter + [num_buckets, num_buckets]
+            cursor = conn.execute(sql, params)
+    else:
+        sql = """
+        WITH total_calc AS (
+            SELECT SUM(size_bytes_source) AS grand_total FROM file
+            WHERE migration_id = ? AND filepath NOT IN (
+                SELECT jf.source_filepath FROM job_file jf
+                JOIN job j ON jf.job_id = j.id
+                WHERE j.migration_id = ? AND jf.completed_at IS NOT NULL
+            )
+        ),
+        running_totals AS (
+            SELECT 
+                f.id AS file_id,
+                f.basename,
+                f.path,
+                f.size_bytes_source,
+                SUM(f.size_bytes_source) OVER (ORDER BY f.size_bytes_source, f.path, f.basename) AS running_total
+            FROM file f
+            WHERE f.migration_id = ? AND f.filepath NOT IN (
+                SELECT jf.source_filepath FROM job_file jf
+                JOIN job j ON jf.job_id = j.id
+                WHERE j.migration_id = ? AND jf.completed_at IS NOT NULL
+            )
         )
-    ),
-    running_totals AS (
         SELECT 
-            f.id AS file_id,
-            f.basename,
-            f.path,
-            f.size_bytes_source,
-            SUM(f.size_bytes_source) OVER (ORDER BY f.size_bytes_source, f.path, f.basename) AS running_total
-        FROM file f
-        WHERE f.migration_id = ? AND f.filepath NOT IN (
-            SELECT jf.source_filepath FROM job_file jf
-            JOIN job j ON jf.job_id = j.id
-            WHERE j.migration_id = ? AND jf.completed_at IS NOT NULL
-        )
-    )
-    SELECT 
-        file_id,
-        basename,
-        path,
-        size_bytes_source,
-        MIN(? - 1, CAST((running_total * ?) / total_calc.grand_total AS INT)) AS bucket
-    FROM running_totals
-    CROSS JOIN total_calc
-    """
-    cursor = conn.execute(sql, (migration_id, ex_id, migration_id, ex_id, num_buckets, num_buckets))
+            file_id,
+            basename,
+            path,
+            size_bytes_source,
+            MIN(? - 1, CAST((running_total * ?) / total_calc.grand_total AS INT)) AS bucket
+        FROM running_totals
+        CROSS JOIN total_calc
+        """
+        cursor = conn.execute(sql, (migration_id, ex_id, migration_id, ex_id, num_buckets, num_buckets))
+        
     return cursor.fetchall()
 
 def get_untransferred_file_ids(conn, migration_id: int) -> List[int]:
@@ -584,14 +692,55 @@ def reset_orphaned_jobs(conn, migration_id: int):
         )
     run_write_transaction(conn, _action, migration_id=migration_id)
 
-def halt_uncompleted_jobs(conn, migration_id: int, session_job_ids: Optional[set] = None):
+def halt_uncompleted_old_jobs(conn, migration_id: int):
     def _action(cursor):
+        cursor.execute(
+            """
+            UPDATE job_file
+            SET status = 'halted', halted_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP
+            WHERE completed_at IS NULL AND failed_at IS NULL AND status != 'halted'
+            AND job_id IN (
+                SELECT id FROM job 
+                WHERE migration_id = ? AND status IN ('queued', 'spawning', 'transfering')
+            )
+            """,
+            (migration_id,)
+        )
+        cursor.execute(
+            """
+            UPDATE job 
+            SET status = 'halted', halted_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP 
+            WHERE migration_id = ? AND status IN ('queued', 'spawning', 'transfering')
+            """,
+            (migration_id,)
+        )
+    run_write_transaction(conn, _action, migration_id=migration_id)
+
+
+def halt_uncompleted_jobs(conn, migration_id: int, session_job_ids: Optional[set] = None, is_abort: bool = False):
+    def _action(cursor):
+        set_clause = "status = 'halted', halted_at = CURRENT_TIMESTAMP"
+        if is_abort:
+            set_clause += ", aborted_at = CURRENT_TIMESTAMP"
+        set_clause += ", updated_at = CURRENT_TIMESTAMP"
+
         if session_job_ids:
             placeholders = ",".join("?" for _ in session_job_ids)
             cursor.execute(
                 f"""
+                UPDATE job_file
+                SET status = 'halted', halted_at = CURRENT_TIMESTAMP,
+                    { 'aborted_at = CURRENT_TIMESTAMP,' if is_abort else '' }
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE completed_at IS NULL AND failed_at IS NULL
+                AND job_id IN ({placeholders})
+                """,
+                list(session_job_ids)
+            )
+            cursor.execute(
+                f"""
                 UPDATE job
-                SET status = 'halted', halted_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP
+                SET {set_clause}
                 WHERE migration_id = ? AND completed_at IS NULL AND failed_at IS NULL
                 AND id IN ({placeholders})
                 """,
@@ -599,9 +748,22 @@ def halt_uncompleted_jobs(conn, migration_id: int, session_job_ids: Optional[set
             )
         else:
             cursor.execute(
-                """
+                f"""
+                UPDATE job_file
+                SET status = 'halted', halted_at = CURRENT_TIMESTAMP,
+                    { 'aborted_at = CURRENT_TIMESTAMP,' if is_abort else '' }
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE completed_at IS NULL AND failed_at IS NULL
+                AND job_id IN (
+                    SELECT id FROM job WHERE migration_id = ?
+                )
+                """,
+                (migration_id,)
+            )
+            cursor.execute(
+                f"""
                 UPDATE job
-                SET status = 'halted', halted_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP
+                SET {set_clause}
                 WHERE migration_id = ? AND completed_at IS NULL AND failed_at IS NULL
                 """,
                 (migration_id,)

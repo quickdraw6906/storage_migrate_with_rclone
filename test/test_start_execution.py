@@ -563,5 +563,89 @@ if __name__ == "__main__":
         max_workers_passed = called_kwargs.get('max_workers') if 'max_workers' in called_kwargs else called_args[0]
         self.assertEqual(max_workers_passed, 2)
 
+    def test_resume_migration_does_not_restart_old_jobs(self):
+        # 1. Initialize migration
+        args_init = Namespace(
+            db_path=self.db_path,
+            source="dropbox",
+            destination="drive",
+            master_file_list=self.master_list,
+            processes=2,
+            verbose=False,
+            max_job_retries=1,
+            force=False
+        )
+        handle_init(args_init)
+        
+        # 2. Simulate that a job was already run and is currently stuck in 'transfering' state
+        conn = get_connection(self.db_path)
+        # Verify a job exists (should be job ID 1)
+        cursor = conn.execute("SELECT id FROM job")
+        job_ids = [row['id'] for row in cursor.fetchall()]
+        self.assertEqual(len(job_ids), 2)  # because we had 2 processes in init, which creates 2 jobs
+        
+        # Let's set job 1 to 'transfering' (orphaned) and job 2 to 'completed'
+        conn.execute("UPDATE job SET status = 'transfering' WHERE id = 1")
+        conn.execute("UPDATE job SET status = 'completed' WHERE id = 2")
+        conn.commit()
+        conn.close()
+        
+        # 3. Resume the migration with handle_start in dry run mode
+        args_start = Namespace(
+            db_path=self.db_path,
+            processes=2,
+            retries=1,
+            is_dry_run=True,
+            tail_method=None
+        )
+        # Mock stdin to avoid prompt block
+        with patch('sys.stdin.isatty', return_value=False):
+            handle_start(args_start)
+            
+        # 4. Verify results
+        conn = get_connection(self.db_path)
+        # The old transfering job (id 1) should now be 'halted'
+        cursor = conn.execute("SELECT status, halted_at FROM job WHERE id = 1")
+        row = cursor.fetchone()
+        self.assertEqual(row['status'], 'halted')
+        self.assertIsNotNone(row['halted_at'])
+        
+        # The old completed job (id 2) should remain 'completed'
+        cursor = conn.execute("SELECT status, halted_at FROM job WHERE id = 2")
+        row = cursor.fetchone()
+        self.assertEqual(row['status'], 'completed')
+        self.assertIsNone(row['halted_at'])
+        
+        # New jobs (ids 3 and 4) should have been created (since we requested 2 processes and there are remaining files)
+        # Let's check status of jobs 3 and 4
+        cursor = conn.execute("SELECT id, status, is_dryrun FROM job WHERE id > 2 ORDER BY id")
+        new_jobs = cursor.fetchall()
+        self.assertEqual(len(new_jobs), 2)
+        for nj in new_jobs:
+            self.assertEqual(nj['status'], 'queued')
+            self.assertEqual(nj['is_dryrun'], 1)  # updated by dry run
+            
+        conn.close()
+
+    def test_log_format(self):
+        import io
+        from src.utils import log
+        import re
+
+        captured_stdout = io.StringIO()
+        with patch('sys.stdout', new=captured_stdout):
+            log("INFO", 42, "hello")
+            log("WARN", None, "world")
+
+        output = captured_stdout.getvalue().strip().split('\n')
+        self.assertEqual(len(output), 2)
+
+        # Expected format: [timestamp] 42 INFO: hello
+        pattern_job = r"^\[\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\] 42 INFO: hello$"
+        self.assertTrue(re.match(pattern_job, output[0]), f"First log line format mismatch: {output[0]}")
+
+        pattern_global = r"^\[\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\] - WARN: world$"
+        self.assertTrue(re.match(pattern_global, output[1]), f"Second log line format mismatch: {output[1]}")
+
 if __name__ == "__main__":
     unittest.main()

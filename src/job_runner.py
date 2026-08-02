@@ -10,7 +10,7 @@ from datetime import datetime
 from typing import Dict, List, Tuple, Optional
 import src.db as db
 import src.constants as const
-from src.utils import get_rclone_command_path
+from src.utils import get_rclone_command_path, log, datetime_now_str
 
 def run_job(job_id: int, db_path: str, migration_dir: str, source: str, destination: str, retries: int, is_dryrun: int, verbose: bool = False, debug: bool = False):
     """
@@ -21,7 +21,7 @@ def run_job(job_id: int, db_path: str, migration_dir: str, source: str, destinat
         db.set_debug_sql_logging(True)
     conn = db.get_connection(db_path)
     pid = os.getpid()
-    print(f"[{datetime_now_str()}] Job {job_id}: Spawned process (PID: {pid}).")
+    log("INFO", job_id, f"Spawned process (PID: {pid}).")
     
     job_dir = const.JOB_DIR_TEMPLATE.format(migration_dir=migration_dir, job_id=job_id)
     log_file_path = os.path.join(job_dir, "copy.log")
@@ -123,11 +123,11 @@ def run_job(job_id: int, db_path: str, migration_dir: str, source: str, destinat
         )
     finally:
         err_file.close()
-    print(f"[{datetime_now_str()}] Job {job_id}: Spawning rclone command (PID: {process.pid})...")
+    log("INFO", job_id, f"Spawning rclone command (PID: {process.pid})...")
     if verbose:
-        print(f"[{datetime_now_str()}] Job {job_id} rclone command: {cmd_str}")
-    print(f"[{datetime_now_str()}] Job {job_id}: Log file: {log_file_path}")
-    print(f"[{datetime_now_str()}] Job {job_id}: Error log: {error_log_path}")
+        log("DEBUG", job_id, f"rclone command: {cmd_str}")
+    log("INFO", job_id, f"Log file: {log_file_path}")
+    log("INFO", job_id, f"Error log: {error_log_path}")
     
     start_time = time.time()
     last_metric_time = start_time
@@ -138,7 +138,7 @@ def run_job(job_id: int, db_path: str, migration_dir: str, source: str, destinat
             
             # Semaphore check
             if db.check_semephore(conn, ["halt", f"halt__jobid__{job_id}"]):
-                print(f"[{datetime_now_str()}] Job {job_id}: Halt semaphore detected. Terminating rclone...")
+                log("WARN", job_id, "Halt semaphore detected. Terminating rclone...")
                 terminate_process(process)
                 
                 # Mark started, non-completed job_files as halted inside transaction
@@ -165,7 +165,7 @@ def run_job(job_id: int, db_path: str, migration_dir: str, source: str, destinat
             time.sleep(1.0)
             
         # Post-process after exit
-        print(f"[{datetime_now_str()}] Job {job_id}: rclone process exited with code {ret_code}.")
+        log("INFO", job_id, f"rclone process exited with code {ret_code}.")
         
         # Capture error log output if available
         error_details = []
@@ -196,7 +196,7 @@ def run_job(job_id: int, db_path: str, migration_dir: str, source: str, destinat
                             error_details.append(line)
 
         if ret_code != 0 and error_details:
-            print(f"[{datetime_now_str()}] Job {job_id} error log output:\n" + "\n".join(error_details), file=sys.stderr)
+            log("ERROR", job_id, "error log output:\n" + "\n".join(error_details), file=sys.stderr)
         
         # Record final performance metric for the job execution run
         elapsed = time.time() - start_time
@@ -219,7 +219,7 @@ def run_job(job_id: int, db_path: str, migration_dir: str, source: str, destinat
             
     except Exception as e:
         tb = traceback.format_exc()
-        print(f"Job {job_id} Exception: {e}\n{tb}", file=sys.stderr)
+        log("ERROR", job_id, f"Exception: {e}\n{tb}", file=sys.stderr)
         try:
             terminate_process(process)
         except Exception:
@@ -232,18 +232,14 @@ def run_job(job_id: int, db_path: str, migration_dir: str, source: str, destinat
 
 # Helper Functions
 
-def datetime_now_str(file_safe=False) -> str:
-    fmt = "%Y%m%dT%H%M%S" if file_safe else "%Y-%m-%d %H:%M:%S"
-    return datetime.utcnow().strftime(fmt)
-
-def shutil_move_safe(src, dst):
+def shutil_move_safe(src, dst, job_id=None):
     try:
         import shutil
         shutil.move(src, dst)
     except Exception as e:
-        print(f"Error archiving {src} -> {dst}: {e}", file=sys.stderr)
+        log("ERROR", job_id, f"Error archiving {src} -> {dst}: {e}", file=sys.stderr)
 
-def query_destination_file_size(destination: str, filepath: str) -> Optional[int]:
+def query_destination_file_size(destination: str, filepath: str, job_id: Optional[int] = None) -> Optional[int]:
     dest_path = get_rclone_command_path(destination)
     file_dest_path = dest_path + filepath.lstrip("/")
     cmd = ["rclone", "lsf", "--format", "s", file_dest_path]
@@ -254,9 +250,9 @@ def query_destination_file_size(destination: str, filepath: str) -> Optional[int
             if size_str.isdigit():
                 return int(size_str)
     except subprocess.TimeoutExpired:
-        print(f"Warning: Timeout querying size for {file_dest_path}", file=sys.stderr)
+        log("WARN", job_id, f"Timeout querying size for {file_dest_path}", file=sys.stderr)
     except Exception as e:
-        print(f"Warning: Error querying size for {file_dest_path}: {e}", file=sys.stderr)
+        log("WARN", job_id, f"Error querying size for {file_dest_path}: {e}", file=sys.stderr)
     return None
 
 def find_job_file_id(conn, job_id: int, filepath: str) -> Optional[int]:

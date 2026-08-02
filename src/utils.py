@@ -1,3 +1,20 @@
+import sys
+from datetime import datetime
+
+def datetime_now_str(file_safe=False) -> str:
+    fmt = "%Y%m%dT%H%M%S" if file_safe else "%Y-%m-%d %H:%M:%S"
+    return datetime.utcnow().strftime(fmt)
+
+def log(level: str, job_id, message: str, file=None):
+    """
+    Logs a message using the format: [timestamp] {job_id} {level}: {message}
+    If job_id is None, it prints '-' as the job ID placeholder.
+    """
+    if file is None:
+        file = sys.stdout
+    job_id_str = str(job_id) if job_id is not None else "-"
+    print(f"[{datetime_now_str()}] {job_id_str} {level}: {message}", file=file)
+
 def normalize_remote(remote: str) -> str:
     """
     Normalizes rclone remote paths by stripping trailing colons and slashes.

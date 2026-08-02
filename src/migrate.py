@@ -8,6 +8,7 @@ from src.commands.halt import handle_halt
 from src.commands.abort import handle_abort
 from src.commands.status import handle_status
 from src.commands.show import handle_show
+from src.commands.dashboard import handle_dashboard
 import src.constants as const
 
 from src.utils import normalize_remote, get_rclone_command_path
@@ -138,6 +139,27 @@ def main(argv: List[str] = None):
         parents=[parent_parser]
     )
     
+    # Subcommand: dashboard
+    parser_dash = subparsers.add_parser(
+        "dashboard",
+        aliases=["dash", "ui"],
+        help="Launch the Dash monitoring dashboard",
+        epilog=RCLONE_HELP_TEXT,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        parents=[parent_parser]
+    )
+    parser_dash.add_argument(
+        "--port",
+        type=int,
+        default=8050,
+        help="Port to run the Dash dashboard web server (default: 8050)"
+    )
+    parser_dash.add_argument(
+        "--host",
+        default="127.0.0.1",
+        help="Host to bind the Dash dashboard web server (default: 127.0.0.1)"
+    )
+    
     args = parser.parse_args(argv)
     if argv:
         if "-v" in argv or "--verbose" in argv:
@@ -195,6 +217,8 @@ def main(argv: List[str] = None):
         handle_status(args)
     elif args.command == "show":
         handle_show(args)
+    elif args.command in ("dashboard", "dash", "ui"):
+        handle_dashboard(args)
 
 if __name__ == "__main__":
     main()

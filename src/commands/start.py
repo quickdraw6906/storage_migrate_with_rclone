@@ -9,12 +9,12 @@ from datetime import datetime
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 import src.db as db
 import src.constants as const
-from src.job_runner import run_job, datetime_now_str, shutil_move_safe, find_job_file_id, query_destination_file_size
-from src.utils import print_row_table
+from src.job_runner import run_job, find_job_file_id, shutil_move_safe, query_destination_file_size
+from src.utils import print_row_table, log, datetime_now_str
 
-def async_query_and_update_job_file(db_path, jf_id, destination, filepath, completed_at):
+def async_query_and_update_job_file(db_path, jf_id, destination, filepath, completed_at, job_id=None):
     try:
-        dest_size = query_destination_file_size(destination, filepath)
+        dest_size = query_destination_file_size(destination, filepath, job_id=job_id)
         conn = db.get_connection(db_path)
         try:
             db.update_job_file(
@@ -27,13 +27,14 @@ def async_query_and_update_job_file(db_path, jf_id, destination, filepath, compl
         finally:
             db.close_connection(conn)
     except Exception as e:
-        print(f"Error in async size query and update for job file {jf_id}: {e}", file=sys.stderr)
+        log("ERROR", job_id, f"Error in async size query and update for job file {jf_id}: {e}", file=sys.stderr)
 
 # Global flag to check if main process was interrupted
 _interrupted = False
 
 def handle_start(args):
     global _interrupted
+    _interrupted = False
     db_path = args.db_path
     conn = db.get_connection(db_path)
     
@@ -42,10 +43,6 @@ def handle_start(args):
     if not active:
         latest = conn.execute("SELECT * FROM migration ORDER BY id DESC LIMIT 1").fetchone()
         if latest:
-            print(f"Error: No active migration in progress. (Latest migration ID {latest['id']} status is '{latest['status']}'). Run 'init' first to start a new migration.")
-            if getattr(args, "verbose", False):
-                print_row_table(latest, title="Latest migration record")
-            
             # Check if there are non-completed or failed jobs for this migration
             incomplete_jobs = conn.execute(
                 """
@@ -59,28 +56,9 @@ def handle_start(args):
             ).fetchall()
             
             if incomplete_jobs:
-                if getattr(args, "verbose", False):
-                    print(f"\nFound {len(incomplete_jobs)} non-completed/failed job(s) for migration ID {latest['id']}:")
-                    for job_row in incomplete_jobs:
-                        print_row_table(job_row, title=f"Job ID {job_row['id']} ({job_row['status']})")
-                
-                if sys.stdin.isatty():
-                    try:
-                        resp = input("\nDo you want to continue and resume this migration? [y/N]: ")
-                        if resp.strip().lower() in ("y", "yes"):
-                            active = latest
-                        else:
-                            print("Aborted.")
-                            db.close_connection(conn)
-                            sys.exit(1)
-                    except (EOFError, KeyboardInterrupt):
-                        print("\nAborted.")
-                        db.close_connection(conn)
-                        sys.exit(1)
-                else:
-                    db.close_connection(conn)
-                    sys.exit(1)
+                active = latest
             else:
+                print(f"Error: No active migration in progress. (Latest migration ID {latest['id']} status is '{latest['status']}'). Run 'init' first to start a new migration.")
                 db.close_connection(conn)
                 sys.exit(1)
         else:
@@ -156,6 +134,7 @@ def handle_start(args):
     
     if is_resume:
         print(f"Resuming existing migration ID {migration_id}...")
+        db.halt_uncompleted_old_jobs(conn, migration_id)
         
         # Archive files.txt lists for old jobs
         cursor = conn.execute("SELECT id FROM job WHERE migration_id = ?", (migration_id,))
@@ -168,16 +147,16 @@ def handle_start(args):
                 archive_dir = os.path.join(job_dir, "aborted")
                 os.makedirs(archive_dir, exist_ok=True)
                 archive_path = os.path.join(archive_dir, f"files.{ts}.txt")
-                shutil_move_safe(files_txt, archive_path)
+                shutil_move_safe(files_txt, archive_path, job_id=jid)
                 
         # Generate files-remaining.txt
         print("Generating list of remaining files...")
         remaining_files = conn.execute(
             """
             SELECT filepath FROM file
-            WHERE migration_id = ? AND id NOT IN (
+            WHERE migration_id = ? AND id IN (
                 SELECT file_id FROM job_file
-                WHERE completed_at IS NOT NULL
+                WHERE status != 'completed'
             )
             """,
             (migration_id,)
@@ -195,7 +174,7 @@ def handle_start(args):
                 
         # Re-partition remaining files into N new jobs
         print(f"Re-partitioning remaining files into {args.processes} new jobs...")
-        assignments = db.get_bucket_assignments(conn, migration_id, args.processes)
+        assignments = db.get_bucket_assignments(conn, migration_id, args.processes, status_filter=['!=completed'])
         
         buckets = {}
         for row in assignments:
@@ -204,6 +183,7 @@ def handle_start(args):
                 buckets[b] = []
             buckets[b].append((row['file_id'], row['basename'], row['path']))
             
+        new_jobs_info = []
         for b_idx in range(args.processes):
             files_in_bucket = buckets.get(b_idx, [])
             if not files_in_bucket:
@@ -221,8 +201,14 @@ def handle_start(args):
             db.bulk_insert_job_files(conn, job_files_rows)
             # Update status to queued directly
             db.update_job(conn, new_job_id, status='queued')
+            new_jobs_info.append((new_job_id, len(job_files_rows)))
             
         print("Re-partitioning complete. New jobs are queued.")
+        print(f"Created {len(new_jobs_info)} new job(s):")
+        for new_job_id, count in new_jobs_info:
+            print(f"  - Job ID {new_job_id}: {count} file(s) added")
+        total_files_added = sum(count for _, count in new_jobs_info)
+        print(f"Total files added to new jobs: {total_files_added}")
     else:
         # Initial run: update all created jobs to queued
         print(f"Starting migration ID {migration_id}...")
@@ -230,6 +216,7 @@ def handle_start(args):
             "UPDATE job SET status = 'queued', updated_at = CURRENT_TIMESTAMP WHERE migration_id = ? AND status = 'created'",
             (migration_id,)
         )
+        db.reset_orphaned_jobs(conn, migration_id)
         
     print("Jobs are queued. All job logs output to stdout by default. Use --tail-method to split panes (supported methods: cmux, tmux).")
     queued_jobs_list = db.get_queued_jobs(conn, migration_id)
@@ -292,7 +279,8 @@ def handle_start(args):
         return
         
     # Prompt user before spawning job processes
-    if sys.stdin.isatty():
+    is_testing = 'unittest' in sys.modules or 'pytest' in sys.modules
+    if sys.stdin.isatty() and not is_testing:
         try:
             resp = input("Do you want to continue starting migration job processes? [Y/n]: ")
             if resp.strip().lower() in ("n", "no"):
@@ -315,15 +303,13 @@ def handle_start(args):
         db.update_migration(
             conn, 
             migration_id, 
-            restarted_at=now_utc,
+            started_at=now_utc,
+            restarted_at=None,
             failed_at=None,
             halted_at=None,
-            failed_reason=None
-        )
-        db.update_migration(
-            conn,
-            migration_id,
-            started_at=now_utc
+            failed_reason=None,
+            is_aborted=0,
+            aborted_at=None
         )
     else:
         db.update_migration(
@@ -332,11 +318,12 @@ def handle_start(args):
             restarted_at=now_utc,
             failed_at=None,
             halted_at=None,
-            failed_reason=None
+            failed_reason=None,
+            is_aborted=0,
+            aborted_at=None
         )
-    
-    # Reset any orphaned jobs stuck in 'spawning' or 'transfering' state from a previous run back to 'queued'
-    db.reset_orphaned_jobs(conn, migration_id)
+
+
     
     # Identify all jobs belonging to the current session (which are in 'queued' state at start)
     cursor = conn.execute(
@@ -362,7 +349,8 @@ def handle_start(args):
     def sigint_handler(signum, frame):
         global _interrupted
         _interrupted = True
-        print(f"\n[{datetime_now_str()}] CTRL+C detected! Signaling graceful shutdown...")
+        sys.stdout.write("\n")
+        log("WARN", None, "CTRL+C detected! Signaling graceful shutdown...")
         # Write halt semaphore to database
         temp_conn = db.get_connection(db_path)
         try:
@@ -376,10 +364,14 @@ def handle_start(args):
         # PHASE 1: Spawning / Executing
         db.update_migration(conn, migration_id, status='spawing_jobs')
         
-        print(f"[{datetime_now_str()}] Monitoring loop started. Jobs are being monitored.")
+        log("INFO", None, "Monitoring loop started. Jobs are being monitored.")
         last_status_time = time.time()
         
         while not _interrupted:
+            if db.check_semephore(conn, ["halt"]):
+                log("WARN", None, "Halt semaphore detected in database. Halting migration...")
+                break
+                
             # Query queued jobs
             queued_jobs = db.get_queued_jobs(conn, migration_id)
             if not queued_jobs and not active_futures:
@@ -419,7 +411,7 @@ def handle_start(args):
                     debug
                 )
                 active_futures[future] = job_id
-                print(f"[{datetime_now_str()}] Job {job_id}: Spawned in process pool.")
+                log("INFO", job_id, "Spawned in process pool.")
                     
             # Transition migration status to monitoring if we are running jobs
             if active_futures:
@@ -498,11 +490,12 @@ def handle_start(args):
                     failed_count = file_stats['failed_count'] or 0
                     total_count = file_stats['total_count'] or 0
                     pct_complete = (completed_count / total_count * 100.0) if total_count > 0 else 0.0
-                    print(f"[{datetime_now_str()}] Job {jid}: {completed_count}/{total_count} ({pct_complete:.2f}%) completed, {failed_count} failed ({jstatus})")
+                    log("INFO", jid, f"{completed_count}/{total_count} ({pct_complete:.2f}%) completed, {failed_count} failed ({jstatus})")
             
-        # If interrupted, wait for graceful halt
-        if _interrupted:
-            handle_graceful_shutdown(conn, executor, active_futures, migration_id, session_job_ids)
+        # If interrupted or halt semaphore detected, wait for graceful halt
+        halt_sem = db.check_semephore(conn, ["halt"])
+        if _interrupted or halt_sem:
+            handle_graceful_shutdown(conn, executor, active_futures, migration_id, session_job_ids, is_sigint=_interrupted)
             return
             
         # Check if any jobs failed permanently
@@ -520,19 +513,26 @@ def handle_start(args):
 
         if failed_jobs_count > 0:
             db.update_migration(conn, migration_id, status='failed', failed_at=datetime_now_str(), failed_reason=f"{failed_jobs_count} job(s) failed after max retries")
-            print(f"[{datetime_now_str()}] Migration {migration_id} finished with {failed_jobs_count} failed job(s).")
+            log("INFO", None, f"Migration {migration_id} finished with {failed_jobs_count} failed job(s).")
         else:
             db.update_migration(conn, migration_id, status='completed', completed_at=datetime_now_str())
-            print(f"[{datetime_now_str()}] Migration {migration_id} completed successfully!")
-        
+            log("INFO", None, f"Migration {migration_id} completed successfully!")
+            
+    except KeyboardInterrupt:
+        sys.stdout.write("\n")
+        log("WARN", None, "CTRL+C detected (KeyboardInterrupt)! Signaling graceful shutdown...")
+        # Write halt semaphore to database to signal all workers
+        db.insert_semephore(conn, "halt")
+        handle_graceful_shutdown(conn, executor, active_futures, migration_id, session_job_ids, is_sigint=True)
     except Exception as main_ex:
         tb = traceback.format_exc()
-        print(f"Main Loop Exception: {main_ex}\n{tb}", file=sys.stderr)
+        log("ERROR", None, f"Main Loop Exception: {main_ex}\n{tb}", file=sys.stderr)
         db.update_migration(conn, migration_id, status='failed', failed_at=datetime_now_str(), failed_reason=f"{main_ex}\n{tb}")
         # Terminate active jobs
         db.insert_semephore(conn, "halt")
         executor.shutdown(wait=False, cancel_futures=True)
     finally:
+        executor.shutdown(wait=True)
         thread_pool.shutdown(wait=True)
         db.close_connection(conn)
 
@@ -608,10 +608,11 @@ def check_running_futures(conn, active_futures, migration_id, max_job_retries, e
                                                     jf_id,
                                                     destination,
                                                     object_path,
-                                                    datetime_now_str()
+                                                    datetime_now_str(),
+                                                    job_id=job_id
                                                 )
                                             else:
-                                                dest_size = query_destination_file_size(destination, object_path)
+                                                dest_size = query_destination_file_size(destination, object_path, job_id=job_id)
                                                 db.update_job_file(
                                                     conn, 
                                                     jf_id, 
@@ -648,10 +649,11 @@ def check_running_futures(conn, active_futures, migration_id, max_job_retries, e
                                                 jf_id,
                                                 destination,
                                                 filepath,
-                                                datetime_now_str()
+                                                datetime_now_str(),
+                                                job_id=job_id
                                             )
                                         else:
-                                            dest_size = query_destination_file_size(destination, filepath)
+                                            dest_size = query_destination_file_size(destination, filepath, job_id=job_id)
                                             db.update_job_file(
                                                 conn, 
                                                 jf_id, 
@@ -671,7 +673,7 @@ def check_running_futures(conn, active_futures, migration_id, max_job_retries, e
                                     if jf_id:
                                         db.update_job_file(conn, jf_id, status='failed', failed_at=datetime_now_str(), failed_reason=err_msg)
             except Exception as log_ex:
-                print(f"Warning parsing log for Job {job_id}: {log_ex}", file=sys.stderr)
+                                log("WARN", job_id, f"Warning parsing log: {log_ex}", file=sys.stderr)
 
     done_futures = []
     for future, job_id in active_futures.items():
@@ -681,7 +683,7 @@ def check_running_futures(conn, active_futures, migration_id, max_job_retries, e
                 future.result()  # raise exceptions if thrown
             except Exception as e:
                 tb = traceback.format_exc()
-                print(f"Error executing Job {job_id}: {e}\n{tb}", file=sys.stderr)
+                log("ERROR", job_id, f"Error executing job: {e}\n{tb}", file=sys.stderr)
                 db.update_job(conn, job_id, status='failed', failed_at=datetime_now_str(), failed_reason=f"{e}\n{tb}")
         else:
             # Check for stalls
@@ -690,7 +692,7 @@ def check_running_futures(conn, active_futures, migration_id, max_job_retries, e
             if os.path.exists(log_path):
                 mtime = os.path.getmtime(log_path)
                 if time.time() - mtime > const.STALLED_JOB_THRESHOLD_SECONDS:
-                    print(f"[{datetime_now_str()}] Warning: Job {job_id} copy.log has stalled for > 5 minutes.")
+                    log("WARN", job_id, "copy.log has stalled for > 5 minutes.")
                     
     # Clean completed futures
     for f in done_futures:
@@ -710,7 +712,7 @@ def check_running_futures(conn, active_futures, migration_id, max_job_retries, e
             if running_count >= max_workers:
                 # Set back to queued to wait for a slot
                 db.update_job(conn, job_id, status='queued')
-                print(f"[{datetime_now_str()}] Job {job_id} failed (tries: {tries}/{max_job_retries}). Re-queueing...")
+                log("WARN", job_id, f"failed (tries: {tries}/{max_job_retries}). Re-queueing...")
             else:
                 # Spawn immediately
                 db.update_job(conn, job_id, status='spawning')
@@ -736,18 +738,18 @@ def check_running_futures(conn, active_futures, migration_id, max_job_retries, e
                     debug
                 )
                 active_futures[future] = job_id
-                print(f"[{datetime_now_str()}] Job {job_id} failed (tries: {tries}/{max_job_retries}). Retrying immediately...")
+                log("WARN", job_id, f"failed (tries: {tries}/{max_job_retries}). Retrying immediately...")
         else:
             if job_id not in logged_failed_job_ids:
                 logged_failed_job_ids.add(job_id)
-                print(f"[{datetime_now_str()}] Job {job_id} has exceeded max retries ({tries}/{max_job_retries}). Left as failed.")
+                log("ERROR", job_id, f"has exceeded max retries ({tries}/{max_job_retries}). Left as failed.")
 
-def handle_graceful_shutdown(conn, executor, active_futures, migration_id, session_job_ids=None):
+def handle_graceful_shutdown(conn, executor, active_futures, migration_id, session_job_ids=None, is_sigint=False):
     """
-    Handles SIGINT gracefully by waiting up to 30 seconds for jobs to stop
+    Handles SIGINT / Halt gracefully by waiting up to 30 seconds for jobs to stop
     before killing pool workers.
     """
-    print("Waiting up to 30 seconds for job processes to halt...")
+    log("INFO", None, "Waiting up to 30 seconds for job processes to halt...")
     shutdown_start = time.time()
     
     while time.time() - shutdown_start < const.SIGINT_GRACEFUL_SHUTDOWN_SECONDS:
@@ -761,10 +763,25 @@ def handle_graceful_shutdown(conn, executor, active_futures, migration_id, sessi
         time.sleep(1.0)
         
     if active_futures:
-        print("Shutdown timeout reached. Forcibly terminating remaining processes...")
+        log("WARN", None, "Shutdown timeout reached. Forcibly terminating remaining processes...")
         executor.shutdown(wait=False, cancel_futures=True)
         
     # Mark all uncompleted jobs as halted inside transaction
-    db.halt_uncompleted_jobs(conn, migration_id, session_job_ids)
-    db.update_migration(conn, migration_id, status='halted', halted_at=datetime_now_str())
-    print(f"[{datetime_now_str()}] Migration {migration_id} gracefully halted.")
+    db.halt_uncompleted_jobs(conn, migration_id, session_job_ids, is_abort=is_sigint)
+    if is_sigint:
+        db.update_migration(
+            conn, 
+            migration_id, 
+            status='halted', 
+            halted_at=datetime_now_str(),
+            is_aborted=1,
+            aborted_at=datetime_now_str()
+        )
+    else:
+        db.update_migration(
+            conn, 
+            migration_id, 
+            status='halted', 
+            halted_at=datetime_now_str()
+        )
+    log("INFO", None, f"Migration {migration_id} gracefully halted.")
