@@ -210,14 +210,14 @@ def create_database(db_path: str, schema_path: Optional[str] = None):
 # ----------------- Migration CRUD -----------------
 
 def insert_migration(conn, masterfilelist_filepath: str, source: str, destination: str, 
-                     verbose: int, max_job_retries: int) -> int:
+                     verbose: int, max_job_retries: int, log_dir: str = "") -> int:
     def _action(cursor):
         cursor.execute(
             """
-            INSERT INTO migration (masterfilelist_filepath, source, destination, verbose, max_job_retries, status)
-            VALUES (?, ?, ?, ?, ?, 'created')
+            INSERT INTO migration (masterfilelist_filepath, source, destination, verbose, max_job_retries, log_dir, status)
+            VALUES (?, ?, ?, ?, ?, ?, 'created')
             """,
-            (masterfilelist_filepath, source, destination, verbose, max_job_retries)
+            (masterfilelist_filepath, source, destination, verbose, max_job_retries, log_dir)
         )
         return cursor.lastrowid
     return run_write_transaction(conn, _action)
@@ -500,3 +500,124 @@ def insert_metric(conn, migration_id: int, job_id: Optional[int], metric_name: s
             (migration_id, job_id, metric_name, metric_value)
         )
     run_write_transaction(conn, _action, migration_id=migration_id, log_slow=log_slow)
+
+def checkpoint_db(conn):
+    """
+    Performs a PASSIVE checkpoint to flush WAL frames to the database file.
+    Does not block other database connections.
+    """
+    try:
+        conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
+    except sqlite3.OperationalError:
+        pass
+
+def close_connection(conn, checkpoint: bool = True):
+    """
+    Checkpoints and closes the database connection.
+    """
+    if conn is not None:
+        if checkpoint:
+            checkpoint_db(conn)
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+def increment_job_tries(conn, job_id: int) -> int:
+    def _action(cursor):
+        cursor.execute("UPDATE job SET tries = tries + 1, updated_at = CURRENT_TIMESTAMP WHERE id = ?", (job_id,))
+    cursor = conn.execute("SELECT migration_id FROM job WHERE id = ?", (job_id,))
+    row = cursor.fetchone()
+    migration_id = row['migration_id'] if row else None
+    run_write_transaction(conn, _action, migration_id=migration_id)
+    
+    cursor = conn.execute("SELECT tries FROM job WHERE id = ?", (job_id,))
+    row = cursor.fetchone()
+    return row['tries'] if row else 1
+
+def start_job_files(conn, job_id: int, start_time_str: str):
+    def _action(cursor):
+        cursor.execute(
+            "UPDATE job_file SET started_at = ?, status = 'started', updated_at = CURRENT_TIMESTAMP WHERE job_id = ? AND completed_at IS NULL",
+            (start_time_str, job_id)
+        )
+    cursor = conn.execute("SELECT migration_id FROM job WHERE id = ?", (job_id,))
+    row = cursor.fetchone()
+    migration_id = row['migration_id'] if row else None
+    run_write_transaction(conn, _action, migration_id=migration_id)
+
+def halt_job_files(conn, job_id: int):
+    def _action(cursor):
+        cursor.execute(
+            """
+            UPDATE job_file 
+            SET status = 'halted', halted_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP
+            WHERE job_id = ? AND completed_at IS NULL AND failed_at IS NULL
+            """,
+            (job_id,)
+        )
+    cursor = conn.execute("SELECT migration_id FROM job WHERE id = ?", (job_id,))
+    row = cursor.fetchone()
+    migration_id = row['migration_id'] if row else None
+    run_write_transaction(conn, _action, migration_id=migration_id)
+
+def fail_job_files(conn, job_id: int, fail_time_str: str, reason: str):
+    def _action(cursor):
+        cursor.execute(
+            """
+            UPDATE job_file 
+            SET status = 'failed', failed_at = ?, failed_reason = ?, updated_at = CURRENT_TIMESTAMP
+            WHERE job_id = ? AND completed_at IS NULL AND (failed_at IS NULL OR status = 'started')
+            """,
+            (fail_time_str, reason, job_id)
+        )
+    cursor = conn.execute("SELECT migration_id FROM job WHERE id = ?", (job_id,))
+    row = cursor.fetchone()
+    migration_id = row['migration_id'] if row else None
+    run_write_transaction(conn, _action, migration_id=migration_id)
+
+def reset_orphaned_jobs(conn, migration_id: int):
+    def _action(cursor):
+        cursor.execute(
+            "UPDATE job SET status = 'queued', updated_at = CURRENT_TIMESTAMP WHERE migration_id = ? AND status IN ('spawning', 'transfering')",
+            (migration_id,)
+        )
+    run_write_transaction(conn, _action, migration_id=migration_id)
+
+def halt_uncompleted_jobs(conn, migration_id: int, session_job_ids: Optional[set] = None):
+    def _action(cursor):
+        if session_job_ids:
+            placeholders = ",".join("?" for _ in session_job_ids)
+            cursor.execute(
+                f"""
+                UPDATE job
+                SET status = 'halted', halted_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP
+                WHERE migration_id = ? AND completed_at IS NULL AND failed_at IS NULL
+                AND id IN ({placeholders})
+                """,
+                [migration_id] + list(session_job_ids)
+            )
+        else:
+            cursor.execute(
+                """
+                UPDATE job
+                SET status = 'halted', halted_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP
+                WHERE migration_id = ? AND completed_at IS NULL AND failed_at IS NULL
+                """,
+                (migration_id,)
+            )
+    run_write_transaction(conn, _action, migration_id=migration_id)
+
+def copy_files_to_new_migration(conn, new_migration_id: int, old_migration_id: int):
+    def _action(cursor):
+        cursor.execute(
+            """
+            INSERT INTO file (migration_id, filepath, basename, path, modifed_at, size_bytes_source)
+            SELECT ?, filepath, basename, path, modifed_at, size_bytes_source
+            FROM file
+            WHERE migration_id = ?
+            """,
+            (new_migration_id, old_migration_id)
+        )
+    run_write_transaction(conn, _action, migration_id=new_migration_id)
+

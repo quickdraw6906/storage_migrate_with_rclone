@@ -1,5 +1,5 @@
 import sys
-from src.db import get_connection, get_active_migration, abort_migration, insert_semephore
+from src.db import get_connection, get_active_migration, abort_migration, insert_semephore, close_connection
 import src.constants as const
 
 def handle_abort(args):
@@ -9,7 +9,7 @@ def handle_abort(args):
     active = get_active_migration(conn)
     if not active:
         print("No active migration found to abort.")
-        conn.close()
+        close_connection(conn)
         return
         
     migration_id = active['id']
@@ -22,4 +22,4 @@ def handle_abort(args):
     insert_semephore(conn, const.SEMEPHORE_HALT)
     
     print(f"Migration ID {migration_id} has been aborted. Halt signal dispatched to all workers.")
-    conn.close()
+    close_connection(conn)

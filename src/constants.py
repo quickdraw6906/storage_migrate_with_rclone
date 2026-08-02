@@ -17,5 +17,5 @@ STALLED_JOB_THRESHOLD_SECONDS = 300  # 5 minutes
 DB_RETRY_BASE_MS = 50
 DB_RETRY_MAX_ATTEMPTS = 0  # 0 = infinite retry (never stop)
 RCLONE_LOG_LEVEL = "INFO"
-RCLONE_STATS_LEVEL = "INFO"
-MONITORING_LOOP_SLEEP_SECONDS = 10  # sleep between monitoring loop iterations
+RCLONE_STATS_LEVEL = "DEBUG"
+MONITORING_LOOP_SLEEP_SECONDS = 1  # sleep between monitoring loop iterations

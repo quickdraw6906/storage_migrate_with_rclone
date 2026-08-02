@@ -1,6 +1,7 @@
 import os
 import re
 import sys
+import json
 import time
 import shutil
 import subprocess
@@ -40,12 +41,11 @@ def run_job(job_id: int, db_path: str, migration_dir: str, source: str, destinat
     )
     
     # Increment tries in the database (since we execute now)
-    conn.execute("UPDATE job SET tries = tries + 1, updated_at = CURRENT_TIMESTAMP WHERE id = ?", (job_id,))
+    tries = db.increment_job_tries(conn, job_id)
     
-    # Retrieve updated job record to get the current tries count
-    cursor = conn.execute("SELECT tries, migration_id FROM job WHERE id = ?", (job_id,))
+    # Retrieve migration_id
+    cursor = conn.execute("SELECT migration_id FROM job WHERE id = ?", (job_id,))
     job_row = cursor.fetchone()
-    tries = job_row['tries'] if job_row else 1
     migration_id = job_row['migration_id'] if job_row else None
     
     tmp_dir = os.path.join(job_dir, "tmp")
@@ -64,7 +64,7 @@ def run_job(job_id: int, db_path: str, migration_dir: str, source: str, destinat
     pending_files = db.get_pending_job_files(conn, job_id)
     if not pending_files:
         db.update_job(conn, job_id, status='completed', completed_at=datetime_now_str())
-        conn.close()
+        db.close_connection(conn)
         return
         
     # 4. Write new files.txt
@@ -94,51 +94,41 @@ def run_job(job_id: int, db_path: str, migration_dir: str, source: str, destinat
         "--log-file", log_file_path,
         "--log-level", rclone_log_level,
         "--stats-log-level", rclone_stats_level,
-        "--error", error_log_path,
         "--cache-chunk-total-size", "10Gi",
         "--cache-tmp-upload-path", tmp_dir,
         "--multi-thread-streams", "1",
         "-u",
         "--files-from", files_txt_path,
         "--no-check-dest",
-        "-v -v -v",
+        "--progress",
+        "--stats-file-name-length", "200",
+        "--stats-log-level", "DEBUG",
+        "--use-json-log",
         source_path, dest_path
     ]
     
     cmd_str = " ".join(cmd)
     db.update_job(conn, job_id, rclone_command=cmd_str)
     
-    # 6. Bulk update job_file started_at and status
-    cursor = conn.execute(
-        "UPDATE job_file SET started_at = ?, status = 'started', updated_at = CURRENT_TIMESTAMP WHERE job_id = ? AND completed_at IS NULL",
-        (datetime_now_str(), job_id)
-    )
+    # 6. Bulk update job_file started_at and status inside transaction
+    db.start_job_files(conn, job_id, datetime_now_str())
     
-    # Spawn subprocess
-    process = subprocess.Popen(
-        cmd,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL
-    )
+    # Spawn subprocess, redirecting stderr to error_log_path
+    err_file = open(error_log_path, 'w', encoding='utf-8')
+    try:
+        process = subprocess.Popen(
+            cmd,
+            stdout=subprocess.DEVNULL,
+            stderr=err_file
+        )
+    finally:
+        err_file.close()
     print(f"[{datetime_now_str()}] Job {job_id}: Spawning rclone command (PID: {process.pid})...")
     if verbose:
         print(f"[{datetime_now_str()}] Job {job_id} rclone command: {cmd_str}")
     print(f"[{datetime_now_str()}] Job {job_id}: Log file: {log_file_path}")
     print(f"[{datetime_now_str()}] Job {job_id}: Error log: {error_log_path}")
     
-    # Track files we have already matched to avoid duplicate writes
-    completed_file_paths = set()
-    failed_file_paths = set()
-    
-    # Build regex patterns
-    # INFO  : folder/file.txt: Copied (new)
-    # INFO  : folder/file.txt: Copied (replaced existing)
-    success_pattern = re.compile(r"INFO\s+:\s+(.*?):\s+Copied\s+\(new|replaced existing\)")
-    # ERROR : folder/file.txt: error message
-    error_pattern = re.compile(r"ERROR\s+:\s+(.*?):\s+(.*)")
-    
-    # Read copy.log in real time
-    log_offset = 0
     start_time = time.time()
     last_metric_time = start_time
     
@@ -146,66 +136,15 @@ def run_job(job_id: int, db_path: str, migration_dir: str, source: str, destinat
         while True:
             ret_code = process.poll()
             
-            # Parse logs
-            if os.path.exists(log_file_path):
-                try:
-                    with open(log_file_path, 'r', encoding='utf-8', errors='ignore') as f:
-                        f.seek(log_offset)
-                        lines = f.readlines()
-                        log_offset = f.tell()
-                        
-                        for line in lines:
-                            # Stream job log output to terminal
-                            sys.stdout.write(line)
-                            sys.stdout.flush()
-                            
-                            # Match success
-                            m_success = success_pattern.search(line)
-                            if m_success:
-                                filepath = m_success.group(1).strip()
-                                if filepath not in completed_file_paths:
-                                    completed_file_paths.add(filepath)
-                                    # Find job_file_id
-                                    jf_id = find_job_file_id(conn, job_id, filepath)
-                                    if jf_id:
-                                        dest_size = query_destination_file_size(destination, filepath)
-                                        db.update_job_file(
-                                            conn, 
-                                            jf_id, 
-                                            status='completed', 
-                                            completed_at=datetime_now_str(), 
-                                            destination_size_bytes=dest_size
-                                        )
-                                    
-                            # Match error
-                            m_error = error_pattern.search(line)
-                            if m_error:
-                                filepath = m_error.group(1).strip()
-                                err_msg = m_error.group(2).strip()
-                                if filepath not in failed_file_paths:
-                                    failed_file_paths.add(filepath)
-                                    jf_id = find_job_file_id(conn, job_id, filepath)
-                                    if jf_id:
-                                        db.update_job_file(conn, jf_id, status='failed', failed_at=datetime_now_str(), failed_reason=err_msg)
-                except Exception as log_ex:
-                    print(f"Job {job_id} Warning parsing log: {log_ex}", file=sys.stderr)
-            
             # Semaphore check
             if db.check_semephore(conn, ["halt", f"halt__jobid__{job_id}"]):
                 print(f"[{datetime_now_str()}] Job {job_id}: Halt semaphore detected. Terminating rclone...")
                 terminate_process(process)
                 
-                # Mark started, non-completed job_files as halted
-                conn.execute(
-                    """
-                    UPDATE job_file 
-                    SET status = 'halted', halted_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP
-                    WHERE job_id = ? AND completed_at IS NULL AND failed_at IS NULL
-                    """,
-                    (job_id,)
-                )
+                # Mark started, non-completed job_files as halted inside transaction
+                db.halt_job_files(conn, job_id)
                 db.update_job(conn, job_id, status='halted', halted_at=datetime_now_str())
-                conn.close()
+                db.close_connection(conn)
                 return
                 
             # Log metrics
@@ -225,15 +164,6 @@ def run_job(job_id: int, db_path: str, migration_dir: str, source: str, destinat
                 
             time.sleep(1.0)
             
-        # Read any remaining log lines before post-processing
-        if os.path.exists(log_file_path):
-            with open(log_file_path, 'r', encoding='utf-8', errors='ignore') as f:
-                f.seek(log_offset)
-                remaining = f.read()
-                if remaining:
-                    sys.stdout.write(remaining)
-                    sys.stdout.flush()
-            
         # Post-process after exit
         print(f"[{datetime_now_str()}] Job {job_id}: rclone process exited with code {ret_code}.")
         
@@ -247,9 +177,23 @@ def run_job(job_id: int, db_path: str, migration_dir: str, source: str, destinat
                     
         if not error_details and os.path.exists(log_file_path):
             with open(log_file_path, 'r', encoding='utf-8', errors='ignore') as lf:
-                error_lines = [line.strip() for line in lf if "ERROR" in line or "Failed" in line or "error" in line.lower()]
-                if error_lines:
-                    error_details.append("\n".join(error_lines))
+                for line in lf:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        data = json.loads(line)
+                        if data.get("level") == "error":
+                            msg = data.get("msg", "")
+                            obj = data.get("object", "")
+                            if obj:
+                                error_details.append(f"ERROR: {obj}: {msg}")
+                            else:
+                                error_details.append(f"ERROR: {msg}")
+                    except Exception:
+                        # Fallback for non-JSON lines
+                        if "ERROR" in line or "Failed" in line or "error" in line.lower():
+                            error_details.append(line)
 
         if ret_code != 0 and error_details:
             print(f"[{datetime_now_str()}] Job {job_id} error log output:\n" + "\n".join(error_details), file=sys.stderr)
@@ -269,15 +213,8 @@ def run_job(job_id: int, db_path: str, migration_dir: str, source: str, destinat
             else:
                 failed_reason_str = f"rclone exited with code {ret_code}"
 
-            # Mark remaining non-completed job files as failed
-            conn.execute(
-                """
-                UPDATE job_file 
-                SET status = 'failed', failed_at = ?, failed_reason = ?, updated_at = CURRENT_TIMESTAMP
-                WHERE job_id = ? AND completed_at IS NULL AND failed_at IS NULL
-                """,
-                (datetime_now_str(), failed_reason_str, job_id)
-            )
+            # Mark remaining non-completed job files as failed inside transaction
+            db.fail_job_files(conn, job_id, datetime_now_str(), failed_reason_str)
             db.update_job(conn, job_id, status='failed', failed_at=datetime_now_str(), failed_reason=failed_reason_str)
             
     except Exception as e:
@@ -287,17 +224,11 @@ def run_job(job_id: int, db_path: str, migration_dir: str, source: str, destinat
             terminate_process(process)
         except Exception:
             pass
-        conn.execute(
-            """
-            UPDATE job_file 
-            SET status = 'failed', failed_at = ?, failed_reason = ?, updated_at = CURRENT_TIMESTAMP
-            WHERE job_id = ? AND completed_at IS NULL AND failed_at IS NULL
-            """,
-            (datetime_now_str(), str(e), job_id)
-        )
+        # Mark remaining non-completed job files as failed inside transaction
+        db.fail_job_files(conn, job_id, datetime_now_str(), str(e))
         db.update_job(conn, job_id, status='failed', failed_at=datetime_now_str(), failed_reason=f"{e}\n{tb}")
     finally:
-        conn.close()
+        db.close_connection(conn)
 
 # Helper Functions
 

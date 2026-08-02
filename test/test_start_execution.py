@@ -78,9 +78,9 @@ def main():
                     continue
                 if "fail_file" in f:
                     should_fail = True
-                    lf.write(f"2026/07/18 12:00:00 ERROR : {f}: failed to transfer file\\n")
+                    lf.write(f'{{"time":"2026-07-18T12:00:00Z","level":"error","msg":"failed to transfer file","object":"{f}"}}\\n')
                 else:
-                    lf.write(f"2026/07/18 12:00:00 INFO  : {f}: Copied (new)\\n")
+                    lf.write(f'{{"time":"2026-07-18T12:00:00Z","level":"info","msg":"Copied (new)","size":100,"object":"{f}"}}\\n')
                 lf.flush()
                 
     if should_fail:
@@ -386,9 +386,22 @@ if __name__ == "__main__":
         self.assertEqual(len(dirs), 1)
         original_dir_name = dirs[0] # e.g. migration.1.20260801T220840
 
-        # 2. Manually create an older directory to test sorting
+        # Verify database has log_dir set
+        conn = get_connection(self.db_path)
+        row_mig = conn.execute("SELECT log_dir FROM migration WHERE id = 1").fetchone()
+        self.assertTrue(row_mig['log_dir'].endswith(original_dir_name))
+        conn.close()
+
+        # 2. Manually create an older directory
         older_dir_name = "migration.1.20260801T000000"
-        os.makedirs(os.path.join(self.temp_migrations_dir, older_dir_name), exist_ok=True)
+        older_dir_path = os.path.join(self.temp_migrations_dir, older_dir_name)
+        os.makedirs(older_dir_path, exist_ok=True)
+
+        # Now, update database log_dir to the older directory path
+        conn = get_connection(self.db_path)
+        conn.execute("UPDATE migration SET log_dir = ? WHERE id = 1", (older_dir_path,))
+        conn.commit()
+        conn.close()
 
         # 3. Dry Run Start
         args_start = Namespace(
@@ -400,16 +413,155 @@ if __name__ == "__main__":
         )
         handle_start(args_start)
 
-        # 4. Verify that the selected directory is the newest one (original_dir_name), not the older one
+        # 4. Verify that the selected directory is the one from the database (which we set to older_dir_name)
         conn = get_connection(self.db_path)
         cursor = conn.execute("SELECT rclone_command FROM job LIMIT 1")
         row = cursor.fetchone()
         rclone_command = row['rclone_command']
         conn.close()
 
-        # The command should contain the newer path, not the older one
-        self.assertIn(original_dir_name, rclone_command)
-        self.assertNotIn(older_dir_name, rclone_command)
+        self.assertIn(older_dir_name, rclone_command)
+        self.assertNotIn(original_dir_name, rclone_command)
+
+    @patch('subprocess.Popen')
+    def test_job_file_status_updated_to_failed_when_job_fails(self, mock_popen):
+        import unittest.mock
+        from src.job_runner import run_job
+        from src.db import create_database, insert_migration, insert_job, bulk_insert_files, bulk_insert_job_files
+        
+        create_database(self.db_path)
+        m_id = insert_migration(get_connection(self.db_path), "paths.txt", "dropbox", "drive", 1, 10)
+        job_id = insert_job(get_connection(self.db_path), m_id)
+        
+        bulk_insert_files(get_connection(self.db_path), [
+            (m_id, "folder/file_fail_test.txt", "file_fail_test.txt", "folder", "2026-07-18", 100),
+        ])
+        
+        conn = get_connection(self.db_path)
+        cursor = conn.execute("SELECT id FROM file WHERE filepath = 'folder/file_fail_test.txt'")
+        file_id = cursor.fetchone()['id']
+        
+        # Insert a job file with status='started' and populated failed_at/failed_reason to simulate a previous failed attempt
+        conn.execute(
+            """
+            INSERT INTO job_file (job_id, file_id, source_filepath, destination_filepath, status, failed_at, failed_reason)
+            VALUES (?, ?, ?, ?, 'started', 'old_timestamp', 'old_reason')
+            """,
+            (job_id, file_id, "folder/file_fail_test.txt", "folder/file_fail_test.txt")
+        )
+        conn.commit()
+        conn.close()
+        
+        # Mock process to exit with non-zero code 1
+        mock_proc = unittest.mock.MagicMock()
+        mock_proc.poll.return_value = 1  # exited with error
+        mock_proc.pid = 99999
+        mock_popen.return_value = mock_proc
+        
+        migration_dir = f"tmp/test_mig_dir_fail_{int(time.time())}"
+        job_dir = f"{migration_dir}/jobs/job_{job_id}"
+        os.makedirs(job_dir, exist_ok=True)
+        
+        # Write empty log file so runner doesn't fail
+        with open(os.path.join(job_dir, "copy.log"), 'w') as f:
+            pass
+            
+        try:
+            run_job(
+                job_id=job_id,
+                db_path=self.db_path,
+                migration_dir=migration_dir,
+                source="dropbox",
+                destination="drive",
+                retries=1,
+                is_dryrun=0
+            )
+            
+            # Verify status in database transitioned to 'failed' and failed_reason updated
+            check_conn = get_connection(self.db_path)
+            chk_row = check_conn.execute("SELECT status, failed_at, failed_reason FROM job_file WHERE job_id = ?", (job_id,)).fetchone()
+            self.assertEqual(chk_row['status'], 'failed')
+            self.assertNotEqual(chk_row['failed_at'], 'old_timestamp')
+            self.assertIn('rclone exited with code 1', chk_row['failed_reason'])
+            check_conn.close()
+        finally:
+            if os.path.exists(migration_dir):
+                shutil.rmtree(migration_dir)
+
+    def test_check_running_futures_filters_by_session_job_ids(self):
+        from src.commands.start import check_running_futures
+        from src.db import create_database, insert_migration, insert_job
+        
+        create_database(self.db_path)
+        conn = get_connection(self.db_path)
+        m_id = insert_migration(conn, "paths.txt", "dropbox", "drive", 1, 10)
+        
+        # Insert two failed jobs with tries = 2
+        job_1 = insert_job(conn, m_id)
+        job_2 = insert_job(conn, m_id)
+        conn.execute("UPDATE job SET status = 'failed', tries = 2 WHERE id IN (?, ?)", (job_1, job_2))
+        conn.commit()
+        
+        session_job_ids = {job_2}
+        logged_failed_job_ids = set()
+        
+        active_futures = {}
+        
+        # Call check_running_futures with session_job_ids containing only job_2
+        with patch('sys.stdout') as mock_stdout:
+            check_running_futures(
+                conn=conn,
+                active_futures=active_futures,
+                migration_id=m_id,
+                max_job_retries=2,
+                executor=None,
+                db_path=self.db_path,
+                migration_dir="tmp/dummy",
+                source="dropbox",
+                destination="drive",
+                retries=1,
+                session_job_ids=session_job_ids,
+                logged_failed_job_ids=logged_failed_job_ids
+            )
+            
+        # Verify job_2 is added to logged_failed_job_ids, but job_1 is not
+        self.assertIn(job_2, logged_failed_job_ids)
+        self.assertNotIn(job_1, logged_failed_job_ids)
+        conn.close()
+
+    @patch('src.commands.start.ProcessPoolExecutor')
+    def test_default_processes_count_matches_job_count(self, mock_executor):
+        # 1. Init with processes=2
+        args_init = Namespace(
+            db_path=self.db_path,
+            source="dropbox",
+            destination="drive",
+            master_file_list=self.master_list,
+            processes=2,
+            verbose=False,
+            max_job_retries=2,
+            force=False
+        )
+        handle_init(args_init)
+        
+        # 2. Start with processes=None (default behavior)
+        args_start = Namespace(
+            db_path=self.db_path,
+            processes=None,
+            retries=1,
+            is_dry_run=False,
+            tail_method=None
+        )
+        
+        # Mock stdin to avoid prompt block
+        with patch('sys.stdin.isatty', return_value=False):
+            handle_start(args_start)
+                
+        # 3. Verify that ProcessPoolExecutor was instantiated with max_workers = 2
+        mock_executor.assert_called()
+        called_args, called_kwargs = mock_executor.call_args
+        max_workers_passed = called_kwargs.get('max_workers') if 'max_workers' in called_kwargs else called_args[0]
+        self.assertEqual(max_workers_passed, 2)
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,6 +1,6 @@
 import sys
 from typing import Optional
-from src.db import get_connection, get_active_migration
+from src.db import get_connection, get_active_migration, close_connection
 
 def format_duration(seconds: float) -> str:
     if seconds <= 0:
@@ -30,7 +30,7 @@ def handle_status(args):
     active = get_active_migration(conn)
     if not active:
         print("No active migration.")
-        conn.close()
+        close_connection(conn)
         return
         
     migration_id = active['id']
@@ -107,4 +107,4 @@ def handle_status(args):
             
         print(status_line)
         
-    conn.close()
+    close_connection(conn)

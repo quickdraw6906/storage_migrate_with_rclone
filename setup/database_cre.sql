@@ -31,6 +31,7 @@ CREATE TABLE migration (
     destination VARCHAR NOT NULL,
     -- Destination rclone remote (e.g. 'drive' or 'drive:/subfolder')
     verbose INTEGER NOT NULL DEFAULT 0,
+    log_dir VARCHAR NOT NULL,
     status VARCHAR NOT NULL DEFAULT 'created' CHECK (
         status IN (
             'created',

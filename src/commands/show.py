@@ -1,6 +1,6 @@
 import os
 import sys
-from src.db import get_connection, get_active_migration
+from src.db import get_connection, get_active_migration, close_connection
 from src.utils import print_row_table
 
 def format_size(bytes_val: float) -> str:
@@ -33,7 +33,7 @@ def handle_show(args):
         
     if not active:
         print("No migrations found in database.")
-        conn.close()
+        close_connection(conn)
         return
         
     migration_id = active['id']
@@ -142,4 +142,4 @@ def handle_show(args):
         print(f"  Other:         {other_jobs}")
     print("=" * 55 + "\n")
     
-    conn.close()
+    close_connection(conn)

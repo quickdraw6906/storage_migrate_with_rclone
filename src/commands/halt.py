@@ -1,5 +1,5 @@
 import sys
-from src.db import get_connection, insert_semephore
+from src.db import get_connection, insert_semephore, close_connection
 import src.constants as const
 
 def handle_halt(args):
@@ -14,4 +14,4 @@ def handle_halt(args):
         insert_semephore(conn, const.SEMEPHORE_HALT)
         print(f"Global halt semaphore '{const.SEMEPHORE_HALT}' inserted for active migration.")
         
-    conn.close()
+    close_connection(conn)

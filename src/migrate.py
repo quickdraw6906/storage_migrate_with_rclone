@@ -93,7 +93,7 @@ def main(argv: List[str] = None):
         formatter_class=argparse.RawDescriptionHelpFormatter,
         parents=[parent_parser]
     )
-    parser_start.add_argument("-p", "--processes", type=int, default=const.DEFAULT_PROCESSES, help="Number of concurrent process workers (default 1)")
+    parser_start.add_argument("-p", "--processes", type=int, default=None, help="Number of concurrent process workers (default: number of jobs in migration)")
     parser_start.add_argument("-r", "--retries", type=int, default=const.DEFAULT_RETRIES, help="Value passed to rclone --retries parameter")
     parser_start.add_argument("-n", "--is-dry-run", action="store_true", help="Print command and queue jobs instead of executing them")
     parser_start.add_argument("-m", "--tail-method", choices=["cmux", "tmux"], help="Method used to monitor log panes in real-time (cmux or tmux)")
