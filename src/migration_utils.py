@@ -223,4 +223,5 @@ def poll_running_jobs(
 
         completed = total_jobs - len(jobs)
         pct_remaining = (len(jobs) / total_jobs) * 100 if total_jobs else 0
+        print("---------------------------------------------------------")
         print(f"\nProgress: {completed}/{total_jobs} done — {pct_remaining:.1f}% remaining\n")

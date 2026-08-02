@@ -66,6 +66,16 @@ body {
 }
 
 /* Dropdown overrides */
+.dash-dropdown,
+.dash-dropdown.Select-control {
+    background-color: rgba(15, 23, 42, 0.6) !important;
+    border: 1px solid rgba(255, 255, 255, 0.1) !important;
+    color: #f8fafc !important;
+    border-radius: 8px !important;
+    min-width: 200px;
+    padding: 0.375rem 0.75rem;
+}
+
 .dash-dropdown .Select-control {
     background-color: rgba(15, 23, 42, 0.6) !important;
     border: 1px solid rgba(255, 255, 255, 0.1) !important;
@@ -73,20 +83,43 @@ body {
     border-radius: 8px !important;
     min-width: 200px;
 }
-.dash-dropdown .Select-value-label, .dash-dropdown .Select-placeholder {
+
+.dash-dropdown span,
+.dash-dropdown .Select-value-label,
+.dash-dropdown .Select-placeholder {
     color: #f8fafc !important;
 }
-.dash-dropdown .Select-menu-outer {
+
+.dash-dropdown .Select-menu-outer,
+.dash-options-list {
     background-color: #0f172a !important;
     border: 1px solid rgba(255, 255, 255, 0.15) !important;
 }
-.dash-dropdown .VirtualizedSelectOption {
+
+.dash-dropdown .VirtualizedSelectOption,
+.dash-dropdown-option,
+.dash-options-list-option {
     background-color: #0f172a !important;
     color: #f8fafc !important;
 }
-.dash-dropdown .VirtualizedSelectFocusedOption {
+
+.dash-dropdown .VirtualizedSelectFocusedOption,
+.dash-dropdown-option:hover,
+.dash-dropdown-option.selected,
+.dash-options-list-option.selected,
+.dash-dropdown-option:focus,
+.dash-options-list-option:hover,
+.dash-options-list-option:focus {
     background-color: rgba(99, 102, 241, 0.2) !important;
     color: #a5b4fc !important;
+}
+
+.dash-dropdown-search {
+    background-color: #0f172a !important;
+    border: 1px solid rgba(255, 255, 255, 0.15) !important;
+    color: #f8fafc !important;
+    border-radius: 4px;
+    padding: 0.375rem 0.75rem;
 }
 
 /* Overall Status Banner */
@@ -210,7 +243,7 @@ body {
 /* Jobs Grid */
 .jobs-grid {
     display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(360px, 1fr));
+    grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
     gap: 1.5rem;
     margin-top: 1.5rem;
 }
@@ -367,4 +400,17 @@ body {
 }
 .custom-table td {
     border-bottom: 1px solid rgba(255, 255, 255, 0.05) !important;
+}
+
+/* Style the dropdown arrows/chevrons to be white */
+.dash-dropdown .Select-arrow,
+.dash-dropdown .Select-arrow svg,
+.dash-dropdown .Select-arrow-zone,
+.dash-dropdown .Select-arrow-zone svg,
+.dash-dropdown [class*="indicator"] svg,
+.dash-dropdown [class*="arrow"] svg,
+.dash-dropdown svg {
+    fill: #f8fafc !important;
+    color: #f8fafc !important;
+    border-color: #f8fafc transparent transparent !important;
 }

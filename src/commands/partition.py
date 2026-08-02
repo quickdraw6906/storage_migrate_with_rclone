@@ -67,7 +67,7 @@ def handle_partition(args):
             b = row['bucket']
             if b not in buckets:
                 buckets[b] = []
-            buckets[b].append((row['file_id'], row['basename'], row['path']))
+            buckets[b].append((row['file_id'], row['basename'], row['path'], row['size_bytes_source']))
             
         # 3. Create N job rows and assign job_files
         print(f"Creating {len(buckets)} job partitions in database...")
@@ -81,15 +81,17 @@ def handle_partition(args):
             
             # Prepare job_file bulk records
             job_files_rows = []
-            for file_id, basename, path in files_in_bucket:
+            total_bytes = 0
+            for file_id, basename, path, size_bytes in files_in_bucket:
                 # Reconstruct the full filepath
                 # If path is empty, filepath is just basename, otherwise path/basename
                 filepath = os.path.join(path, basename) if path else basename
                 job_files_rows.append((job_id, file_id, filepath, filepath))
+                total_bytes += size_bytes or 0
                 
             # Bulk insert
             bulk_insert_job_files(conn, job_files_rows)
-            print(f"  Created Job ID {job_id} with {len(job_files_rows)} files.")
+            print(f"  Created Job ID {job_id} with {len(job_files_rows)} files ({total_bytes} bytes).")
             
         print("Partitioning complete.")
     finally:

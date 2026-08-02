@@ -55,7 +55,7 @@ def handle_start(args):
                 (latest['id'],)
             ).fetchall()
             
-            if incomplete_jobs:
+            if latest['status'] != 'completed' and incomplete_jobs:
                 active = latest
             else:
                 print(f"Error: No active migration in progress. (Latest migration ID {latest['id']} status is '{latest['status']}'). Run 'init' first to start a new migration.")
@@ -473,6 +473,8 @@ def handle_start(args):
                 jobs_status = cursor_status.fetchall()
                 for js in jobs_status:
                     jid = js['id']
+                    if session_job_ids and jid not in session_job_ids:
+                        continue
                     jstatus = js['status']
                     cursor_files = conn.execute(
                         """

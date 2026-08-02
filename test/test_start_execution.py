@@ -647,5 +647,63 @@ if __name__ == "__main__":
         pattern_global = r"^\[\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\] - WARN: world$"
         self.assertTrue(re.match(pattern_global, output[1]), f"Second log line format mismatch: {output[1]}")
 
+    def test_status_summary_only_reports_session_jobs(self):
+        import io
+        from unittest.mock import MagicMock
+
+        # 1. Initialize migration
+        args_init = Namespace(
+            db_path=self.db_path,
+            source="dropbox",
+            destination="drive",
+            master_file_list=self.master_list,
+            processes=2,
+            verbose=False,
+            max_job_retries=1,
+            force=False
+        )
+        handle_init(args_init)
+        
+        # 2. Modify job statuses in the DB: Job 1 is 'halted' (old), Job 2 is 'queued' (new)
+        conn = get_connection(self.db_path)
+        conn.execute("UPDATE job SET status = 'halted' WHERE id = 1")
+        conn.execute("UPDATE job SET status = 'queued' WHERE id = 2")
+        # Add a job file for each job to make sure the queries work
+        conn.execute("INSERT INTO job_file (job_id, file_id, source_filepath, destination_filepath, status) VALUES (1, 1, 'f1.txt', 'f1.txt', 'completed')")
+        conn.execute("INSERT INTO job_file (job_id, file_id, source_filepath, destination_filepath, status) VALUES (2, 2, 'f2.txt', 'f2.txt', 'completed')")
+        conn.commit()
+        conn.close()
+        
+        # 3. Call handle_start with mocked time, executor, stdin, stdout, and sleep
+        args_start = Namespace(
+            db_path=self.db_path,
+            processes=2,
+            retries=1,
+            is_dry_run=False,
+            tail_method=None
+        )
+        
+        mock_future = MagicMock()
+        mock_future.done.return_value = True
+        mock_future.result.return_value = None
+        
+        captured_stdout = io.StringIO()
+        
+        with patch('sys.stdin.isatty', return_value=False), \
+             patch('sys.stdout', new=captured_stdout), \
+             patch('time.sleep', return_value=None), \
+             patch('time.time', side_effect=[100.0, 120.0, 125.0, 130.0, 135.0]), \
+             patch('concurrent.futures.ProcessPoolExecutor.submit', return_value=mock_future):
+            
+            handle_start(args_start)
+            
+        output = captured_stdout.getvalue()
+        
+        # Verify that newly created jobs (Job 3/4, which are in session_job_ids) are reported in status logs
+        # and Job 1/2 (which are not in session_job_ids) are NOT reported in status logs.
+        self.assertIn(" 3 INFO: ", output)
+        self.assertNotIn(" 1 INFO: ", output)
+        self.assertNotIn(" 2 INFO: ", output)
+
 if __name__ == "__main__":
     unittest.main()

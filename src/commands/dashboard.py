@@ -96,41 +96,39 @@ def get_migration_details(db_path: str, migration_id: int) -> Optional[Dict[str,
 def get_overall_stats(db_path: str, migration_id: int) -> Dict[str, Any]:
     conn = db.get_connection(db_path)
     try:
-        # File counters
+        # File counters aggregated from file table with job_file status joins
         row_files = conn.execute(
             """
             SELECT 
-                COUNT(jf.id) as total_files,
-                SUM(f.size_bytes_source) as total_size,
-                SUM(CASE WHEN jf.status = 'completed' THEN 1 ELSE 0 END) as completed_files,
-                SUM(CASE WHEN jf.status = 'completed' THEN f.size_bytes_source ELSE 0 END) as completed_size,
-                SUM(CASE WHEN jf.status = 'failed' THEN 1 ELSE 0 END) as failed_files,
-                SUM(CASE WHEN jf.status = 'failed' THEN f.size_bytes_source ELSE 0 END) as failed_size
-            FROM job_file jf
-            JOIN job j ON jf.job_id = j.id
-            JOIN file f ON jf.file_id = f.id
-            WHERE j.migration_id = ?
+                COUNT(id) as total_files,
+                SUM(size_bytes_source) as total_size,
+                SUM(CASE WHEN file_state = 3 THEN 1 ELSE 0 END) as completed_files,
+                SUM(CASE WHEN file_state = 3 THEN size_bytes_source ELSE 0 END) as completed_size,
+                SUM(CASE WHEN file_state = 2 THEN 1 ELSE 0 END) as failed_files,
+                SUM(CASE WHEN file_state = 2 THEN size_bytes_source ELSE 0 END) as failed_size
+            FROM (
+                SELECT 
+                    f.id,
+                    f.size_bytes_source,
+                    MAX(CASE WHEN jf.status = 'completed' THEN 3
+                             WHEN jf.status = 'failed' THEN 2
+                             WHEN jf.status IS NOT NULL THEN 1
+                             ELSE 0 END) as file_state
+                FROM file f
+                LEFT JOIN job_file jf ON f.id = jf.file_id
+                WHERE f.migration_id = ?
+                GROUP BY f.id
+            )
             """,
             (migration_id,)
         ).fetchone()
         
-        # In case the table joins above yield empty because job_file is not populated yet:
-        # Fallback to direct 'file' table count for the migration
         total_files = row_files['total_files'] or 0
         total_size = row_files['total_size'] or 0
         completed_files = row_files['completed_files'] or 0
         completed_size = row_files['completed_size'] or 0
         failed_files = row_files['failed_files'] or 0
         failed_size = row_files['failed_size'] or 0
-
-        if total_files == 0:
-            # Let's count from file table
-            row_raw_files = conn.execute(
-                "SELECT COUNT(*), SUM(size_bytes_source) FROM file WHERE migration_id = ?",
-                (migration_id,)
-            ).fetchone()
-            total_files = row_raw_files[0] or 0
-            total_size = row_raw_files[1] or 0
 
         return {
             'total_files': total_files,
@@ -243,8 +241,13 @@ def handle_dashboard(args):
     print(f"Database source: {db_path}")
     print(f"Server address:  http://{host}:{port}")
     
+    # Locate the assets directory at the project root
+    project_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    assets_folder = os.path.join(project_root, "assets")
+
     app = dash.Dash(
         __name__,
+        assets_folder=assets_folder,
         external_stylesheets=[dbc.themes.DARKLY, "https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap"],
         suppress_callback_exceptions=True
     )
@@ -268,6 +271,7 @@ def handle_dashboard(args):
                                 options=[],
                                 placeholder="Select a migration...",
                                 clearable=False,
+                                searchable=False,
                                 className="dash-dropdown"
                             )
                         ], className="control-item"),
@@ -278,21 +282,34 @@ def handle_dashboard(args):
                             dcc.Dropdown(
                                 id='refresh-interval-selector',
                                 options=[
+                                    {'label': 'Disabled', 'value': 0},
                                     {'label': 'Every 2s', 'value': 2000},
                                     {'label': 'Every 5s', 'value': 5000},
                                     {'label': 'Every 15s', 'value': 15000},
-                                    {'label': 'Every 30s', 'value': 30000},
-                                    {'label': 'Off', 'value': 0}
+                                    {'label': 'Every 30s', 'value': 30000}
                                 ],
                                 value=5000,
                                 clearable=False,
+                                searchable=False,
                                 className="dash-dropdown"
+                            )
+                        ], className="control-item"),
+                        
+                        # Toggle Switch for Halted Jobs
+                        html.Div([
+                            html.Label("\u00a0", className="control-label"),
+                            dbc.Checklist(
+                                id='show-halted-toggle',
+                                options=[{'label': 'Show halted jobs', 'value': 'show'}],
+                                value=[],
+                                switch=True,
+                                style={'marginTop': '0.45rem', 'color': '#94a3b8', 'fontWeight': '500'}
                             )
                         ], className="control-item"),
                         
                         # Force Refresh Button
                         html.Div([
-                            html.Label("\\u00a0", className="control-label"),
+                            html.Label("\u00a0", className="control-label"),
                             dbc.Button(
                                 "Refresh Now",
                                 id='force-refresh-btn',
@@ -333,7 +350,7 @@ def handle_dashboard(args):
             dbc.Modal([
                 dbc.ModalHeader([
                     dbc.ModalTitle(id="log-modal-title", style={'fontWeight': '700'}),
-                    html.Button("\\u00d7", id="close-log-modal", className="close-btn-custom")
+                    html.Button("\u00d7", id="close-log-modal", className="close-btn-custom")
                 ], close_button=False),
                 dbc.ModalBody([
                     html.Pre(id="log-modal-content", className="log-area"),
@@ -350,7 +367,7 @@ def handle_dashboard(args):
             dbc.Modal([
                 dbc.ModalHeader([
                     dbc.ModalTitle(id="files-modal-title", style={'fontWeight': '700'}),
-                    html.Button("\\u00d7", id="close-files-modal", className="close-btn-custom")
+                    html.Button("\u00d7", id="close-files-modal", className="close-btn-custom")
                 ], close_button=False),
                 dbc.ModalBody([
                     html.Div(id="files-modal-content", style={'maxHeight': '500px', 'overflowY': 'auto'})
@@ -379,7 +396,7 @@ def handle_dashboard(args):
             
         options = []
         for m in migrations:
-            label = f"ID: {m['id']} | {m['source']} \\u2192 {m['destination']} ({m['status']})"
+            label = f"ID: {m['id']} | {m['source']} \u2192 {m['destination']} ({m['status']})"
             options.append({'label': label, 'value': m['id']})
             
         # Default to the first (latest) migration if none is selected, or if current selection is invalid
@@ -405,9 +422,10 @@ def handle_dashboard(args):
         Output('jobs-grid-container', 'children'),
         Input('migration-picker', 'value'),
         Input('refresh-interval', 'n_intervals'),
-        Input('force-refresh-btn', 'n_clicks')
+        Input('force-refresh-btn', 'n_clicks'),
+        Input('show-halted-toggle', 'value')
     )
-    def update_dashboard_data(migration_id, n_intervals, n_clicks):
+    def update_dashboard_data(migration_id, n_intervals, n_clicks, show_halted):
         if migration_id is None:
             return (
                 html.Div("No migration selected.", style={'color': '#94a3b8'}),
@@ -500,9 +518,13 @@ def handle_dashboard(args):
         
         # Get Job Cards Details
         jobs = get_jobs_list(db_path, migration_id)
+        if not show_halted or 'show' not in show_halted:
+            jobs = [j for j in jobs if j['status'] != 'halted']
+
         if not jobs:
+            msg = "No jobs have been created for this migration yet." if not get_jobs_list(db_path, migration_id) else "No active or non-halted jobs found."
             return stats_banner_children, html.Div(
-                "No jobs have been created for this migration yet.",
+                msg,
                 style={'gridColumn': '1 / -1', 'textAlign': 'center', 'padding': '3rem', 'color': '#64748b'}
             )
             
@@ -656,8 +678,6 @@ def handle_dashboard(args):
             # Check if clicked is non-zero
             # Click counts array order maps directly to the matching input query
             # We must verify that the triggered index has actual clicks
-            idx = ctx.triggered[0]['id']
-            # Convert str representation of dictionary to index in btn_clicks list if necessary
             # Simple check: if clicked sum is 0, do not open
             if not any(btn_clicks):
                 return False, "", "", None
