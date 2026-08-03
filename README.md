@@ -66,7 +66,7 @@ The state of the migration is tracked using a local SQLite database file, `cloud
 2. **`file`**: Master list of files to migrate, including filenames, paths, sizes, and modification dates.
 3. **`job`**: Represents a chunk of files scheduled for migration. Tracks execution status, tries, spawned shell commands, start/end/halted timestamps, and logs.
 4. **`job_file`**: Maps individual files to their assigned jobs, recording transmission results, completed/failed timestamps, retry counts, and specific rclone failure logs.
-5. **`semephore`**: Used to communicate async interruption and halt signals (`halt` or `halt__jobid__{job_id}`) across running processes.
+5. **`semaphore`**: Used to communicate async interruption and halt signals (`halt` or `halt__jobid__{job_id}`) across running processes.
 6. **`perf_metric`**: Telemetry log recording average throughput (`avg_xfer_bytes_sec`) and database transaction performance logs.
 
 ---

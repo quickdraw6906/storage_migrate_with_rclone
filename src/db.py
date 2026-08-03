@@ -574,25 +574,25 @@ def get_untransferred_file_ids(conn, migration_id: int) -> List[int]:
 
 # ----------------- Semaphore CRUD -----------------
 
-def insert_semephore(conn, name: str):
+def insert_semaphore(conn, name: str):
     def _action(cursor):
-        cursor.execute("INSERT INTO semephore (semephore_name) VALUES (?)", (name,))
+        cursor.execute("INSERT INTO semaphore (semaphore_name) VALUES (?)", (name,))
     run_write_transaction(conn, _action)
 
-def check_semephore(conn, names: List[str]) -> bool:
+def check_semaphore(conn, names: List[str]) -> bool:
     if not names:
         return False
     placeholders = ", ".join(["?"] * len(names))
     cursor = conn.execute(
-        f"SELECT COUNT(*) FROM semephore WHERE semephore_name IN ({placeholders})",
+        f"SELECT COUNT(*) FROM semaphore WHERE semaphore_name IN ({placeholders})",
         names
     )
     row = cursor.fetchone()
     return (row[0] > 0) if row else False
 
-def clear_semephores(conn):
+def clear_semaphores(conn):
     def _action(cursor):
-        cursor.execute("DELETE FROM semephore")
+        cursor.execute("DELETE FROM semaphore")
     run_write_transaction(conn, _action)
 
 # ----------------- Metrics CRUD -----------------
@@ -616,7 +616,7 @@ def checkpoint_db(conn):
     """
     try:
         conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
-    except sqlite3.OperationalError:
+    except (sqlite3.OperationalError, sqlite3.ProgrammingError):
         pass
 
 def close_connection(conn, checkpoint: bool = True):

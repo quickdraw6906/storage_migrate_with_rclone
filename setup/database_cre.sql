@@ -1,6 +1,6 @@
-CREATE TABLE semephore (
+CREATE TABLE semaphore (
     -- Supported semaphores: halt, halt__jobid__{#}
-    semephore_name VARCHAR NOT NULL
+    semaphore_name VARCHAR NOT NULL
 );
 -- Content hash algo:
 -- https://www.dropbox.com/developers/reference/content-hash?_tk=guides_lp&_ad=deepdive3&_camp=content_hash
@@ -13,6 +13,10 @@ CREATE TABLE file (
     basename VARCHAR,
     -- Base name from POST to api.dropboxapi.com/2/files/list_folder
     path VARCHAR,
+    -- If a duplicate of a file in a canonical path, store the duplicate in the same directory as the canonical
+    -- file. This lets an operator quicky pick one of many duplicates to keep and delete the others.
+    -- Note: The basename will need to be modified to add "(x)" at the end to disambiguate.
+    redirect_path VARCHAR,
     modifed_at VARCHAR,
     -- TS when added, from POST to api.dropboxapi.com/2/files/list_folder
     size_bytes_source INTEGER,
@@ -154,3 +158,8 @@ CREATE TABLE perf_metric(
     FOREIGN KEY (migration_id) REFERENCES migration(id),
     FOREIGN KEY (job_id) REFERENCES job(id)
 );
+
+CREATE INDEX IF NOT EXISTS idx_file_migration_id ON file(migration_id);
+CREATE INDEX IF NOT EXISTS idx_job_file_file_id ON job_file(file_id);
+CREATE INDEX IF NOT EXISTS idx_job_file_job_id ON job_file(job_id);
+CREATE INDEX IF NOT EXISTS idx_job_file_status_file_id ON job_file(status, file_id);

@@ -125,9 +125,9 @@ def handle_start(args):
     print(f"Logs directory: {migration_dir}")
         
     # 3. Check if this is a resume
-    # We are resuming if there are completed, failed, or halted jobs in the DB for this migration
+    # We are resuming if there are failed or halted jobs in the DB for this migration
     cursor = conn.execute(
-        "SELECT COUNT(*) FROM job WHERE migration_id = ? AND status IN ('transfering', 'halted', 'completed', 'failed')",
+        "SELECT COUNT(*) FROM job WHERE migration_id = ? AND status IN ('transfering', 'halted', 'failed')",
         (migration_id,)
     )
     is_resume = cursor.fetchone()[0] > 0
@@ -292,7 +292,7 @@ def handle_start(args):
             db.close_connection(conn)
             return
 
-    db.clear_semephores(conn)
+    db.clear_semaphores(conn)
     
     # Check if started_at is NULL in the database
     migration_row = conn.execute("SELECT started_at FROM migration WHERE id = ?", (migration_id,)).fetchone()
@@ -354,7 +354,7 @@ def handle_start(args):
         # Write halt semaphore to database
         temp_conn = db.get_connection(db_path)
         try:
-            db.insert_semephore(temp_conn, "halt")
+            db.insert_semaphore(temp_conn, "halt")
         finally:
             db.close_connection(temp_conn)
         
@@ -368,7 +368,7 @@ def handle_start(args):
         last_status_time = time.time()
         
         while not _interrupted:
-            if db.check_semephore(conn, ["halt"]):
+            if db.check_semaphore(conn, ["halt"]):
                 log("WARN", None, "Halt semaphore detected in database. Halting migration...")
                 break
                 
@@ -495,7 +495,7 @@ def handle_start(args):
                     log("INFO", jid, f"{completed_count}/{total_count} ({pct_complete:.2f}%) completed, {failed_count} failed ({jstatus})")
             
         # If interrupted or halt semaphore detected, wait for graceful halt
-        halt_sem = db.check_semephore(conn, ["halt"])
+        halt_sem = db.check_semaphore(conn, ["halt"])
         if _interrupted or halt_sem:
             handle_graceful_shutdown(conn, executor, active_futures, migration_id, session_job_ids, is_sigint=_interrupted)
             return
@@ -524,14 +524,14 @@ def handle_start(args):
         sys.stdout.write("\n")
         log("WARN", None, "CTRL+C detected (KeyboardInterrupt)! Signaling graceful shutdown...")
         # Write halt semaphore to database to signal all workers
-        db.insert_semephore(conn, "halt")
+        db.insert_semaphore(conn, "halt")
         handle_graceful_shutdown(conn, executor, active_futures, migration_id, session_job_ids, is_sigint=True)
     except Exception as main_ex:
         tb = traceback.format_exc()
         log("ERROR", None, f"Main Loop Exception: {main_ex}\n{tb}", file=sys.stderr)
         db.update_migration(conn, migration_id, status='failed', failed_at=datetime_now_str(), failed_reason=f"{main_ex}\n{tb}")
         # Terminate active jobs
-        db.insert_semephore(conn, "halt")
+        db.insert_semaphore(conn, "halt")
         executor.shutdown(wait=False, cancel_futures=True)
     finally:
         executor.shutdown(wait=True)
@@ -689,12 +689,13 @@ def check_running_futures(conn, active_futures, migration_id, max_job_retries, e
                 db.update_job(conn, job_id, status='failed', failed_at=datetime_now_str(), failed_reason=f"{e}\n{tb}")
         else:
             # Check for stalls
-            job_dir = const.JOB_DIR_TEMPLATE.format(migration_dir=migration_dir, job_id=job_id)
-            log_path = os.path.join(job_dir, "copy.log")
-            if os.path.exists(log_path):
-                mtime = os.path.getmtime(log_path)
-                if time.time() - mtime > const.STALLED_JOB_THRESHOLD_SECONDS:
-                    log("WARN", job_id, "copy.log has stalled for > 5 minutes.")
+            # job_dir = const.JOB_DIR_TEMPLATE.format(migration_dir=migration_dir, job_id=job_id)
+            # log_path = os.path.join(job_dir, "copy.log")
+            # if os.path.exists(log_path):
+            #     mtime = os.path.getmtime(log_path)
+                # if time.time() - mtime > const.STALLED_JOB_THRESHOLD_SECONDS:
+                #     log("WARN", job_id, "copy.log has stalled for > 5 minutes.")
+            pass
                     
     # Clean completed futures
     for f in done_futures:

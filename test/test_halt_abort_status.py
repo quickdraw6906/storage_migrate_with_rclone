@@ -4,7 +4,7 @@ import sys
 import io
 import time
 from argparse import Namespace
-from src.db import create_database, get_connection, insert_migration, insert_job, check_semephore, insert_metric, bulk_insert_files, bulk_insert_job_files, update_job, halt_uncompleted_jobs
+from src.db import create_database, get_connection, insert_migration, insert_job, check_semaphore, insert_metric, bulk_insert_files, bulk_insert_job_files, update_job, halt_uncompleted_jobs
 from src.commands.halt import handle_halt
 from src.commands.abort import handle_abort
 from src.commands.status import handle_status
@@ -30,12 +30,12 @@ class TestHaltAbortStatus(unittest.TestCase):
         # Global halt
         args_global = Namespace(db_path=self.db_path, job_id=None)
         handle_halt(args_global)
-        self.assertTrue(check_semephore(self.conn, ["halt"]))
+        self.assertTrue(check_semaphore(self.conn, ["halt"]))
         
         # Job specific halt
         args_job = Namespace(db_path=self.db_path, job_id=42)
         handle_halt(args_job)
-        self.assertTrue(check_semephore(self.conn, ["halt__jobid__42"]))
+        self.assertTrue(check_semaphore(self.conn, ["halt__jobid__42"]))
 
     def test_abort(self):
         # Create active migration
@@ -89,7 +89,7 @@ class TestHaltAbortStatus(unittest.TestCase):
             self.assertIsNotNone(row['aborted_at'])
         
         # Verify semaphore inserted
-        self.assertTrue(check_semephore(self.conn, ["halt"]))
+        self.assertTrue(check_semaphore(self.conn, ["halt"]))
 
     def test_halt_uncompleted_jobs_with_abort(self):
         m_id = insert_migration(self.conn, "paths.txt", "dropbox", "drive", 1, 5)

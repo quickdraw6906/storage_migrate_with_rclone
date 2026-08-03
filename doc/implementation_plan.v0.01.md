@@ -2,7 +2,7 @@
 
 ## Overview
 
-Build a Python CLI tool that orchestrates parallel `rclone copy` processes to migrate files from Dropbox to Google Drive. State is tracked in a SQLite database. The tool supports initialization, partitioning, parallel execution with a ProcessPoolExecutor, halting via semephore, abort, status reporting, and automatic resume on restart.
+Build a Python CLI tool that orchestrates parallel `rclone copy` processes to migrate files from Dropbox to Google Drive. State is tracked in a SQLite database. The tool supports initialization, partitioning, parallel execution with a ProcessPoolExecutor, halting via semaphore, abort, status reporting, and automatic resume on restart.
 
 ## Architecture
 
@@ -16,7 +16,7 @@ migrate.py <command> [args]
     └── status    → src/commands/status.py
 
 src/db.py          ← Central DB writer layer (WAL, busy timeout, exponential retry backoff)
-src/job_runner.py  ← Job process logic (rclone spawn, log parse, semephore check)
+src/job_runner.py  ← Job process logic (rclone spawn, log parse, semaphore check)
 src/metrics.py     ← Metrics collection and perf_metric writes
 src/monitor.py     ← cmux/tmux/union log tailing
 src/constants.py   ← Shared constants and config
@@ -40,8 +40,8 @@ Multiple OS processes write to the same SQLite database. To handle contention:
 ### Signal Handling (CTRL+C / SIGINT)
 
 Both the main process and job processes trap CTRL+C / SIGINT:
-1. Insert the global halt semephore ('halt') into the semephore table
-2. Wait up to 30 seconds for running job processes to detect the semephore and exit cleanly
+1. Insert the global halt semaphore ('halt') into the semaphore table
+2. Wait up to 30 seconds for running job processes to detect the semaphore and exit cleanly
 3. If processes haven't exited after 30 seconds, send SIGTERM
 4. Update all running jobs: set status = 'halted', halted_at = CURRENT_TIMESTAMP
 5. Update migration: set status = 'halted', halted_at = CURRENT_TIMESTAMP
@@ -103,8 +103,8 @@ workspace/
   DEFAULT_MAX_JOB_RETRIES = 10
   MIGRATION_DIR_TEMPLATE = "migrations/migration.{migration_id}.{timestamp}"
   JOB_DIR_TEMPLATE = "{migration_dir}/jobs/job_{job_id}"
-  SEMEPHORE_HALT = "halt"
-  SEMEPHORE_HALT_JOB_TEMPLATE = "halt__jobid__{job_id}"
+  semaphore_HALT = "halt"
+  semaphore_HALT_JOB_TEMPLATE = "halt__jobid__{job_id}"
   SIGINT_GRACEFUL_SHUTDOWN_SECONDS = 30
   STALLED_JOB_THRESHOLD_SECONDS = 300  # 5 minutes
   DB_RETRY_BASE_MS = 50
@@ -144,7 +144,7 @@ All schema changes have been applied by the user. Current state of `setup/databa
 | Remove `filegroup_id` from job and job_file tables | ✅ Done |
 | Remove `sourcedirectorylist_filepath` from migration table | ✅ Done |
 | Add `source` and `destination` columns to migration table | ✅ Done |
-| Keep `semephore` spelling (user preference) | ✅ Confirmed |
+| Keep `semaphore` spelling (user preference) | ✅ Confirmed |
 | No `processes` column needed in migration table | ✅ Confirmed |
 | Move `is_dryrun` from migration to job table | ✅ Done |
 | Add `rclone_command` column to job table | ✅ Done |
@@ -189,10 +189,10 @@ CRUD helpers:
   - `bulk_insert_files(conn, rows)` — batch insert from CSV, skip rows with size_bytes = -1
   - `get_bucket_assignments(conn, num_buckets, file_ids=None) → list[row]` — dynamic bucket query parameterized by N. Optional file_ids filter for re-partitioning.
   - `get_untransferred_file_ids(conn, migration_id) → list[int]` — file IDs where job_file.completed_at IS NULL
-- [ ] Semephore:
-  - `insert_semephore(conn, name)`
-  - `check_semephore(conn, names: list[str]) → bool`
-  - `clear_semephores(conn)`
+- [ ] semaphore:
+  - `insert_semaphore(conn, name)`
+  - `check_semaphore(conn, names: list[str]) → bool`
+  - `clear_semaphores(conn)`
 - [ ] Metrics:
   - `insert_metric(conn, migration_id, job_id, metric_name, metric_value)`
 
@@ -298,7 +298,7 @@ The Start command has three distinct phases in the main process, plus the job pr
   1. If no initialized migration or if latest migration is aborted, throw exception and exit with error code
   2. Get active migration (not aborted, not completed)
   3. Throw exception if no jobs or job_files defined
-  4. Clear semephore table (remove stale halt signals)
+  4. Clear semaphore table (remove stale halt signals)
   5. **If existing non-completed migration (resume)**:
      a. Report auto-resume on console
      b. For each old job with an existing `files.txt`: move it to `aborted/files.YYYYMMDDTHHMMSS.txt` within that job's directory
@@ -345,7 +345,7 @@ The Start command has three distinct phases in the main process, plus the job pr
     - `cmux`: open a cmux split pane per job, each tailing that job's copy.log
     - `tmux`: open a tmux window per job, each tailing that job's copy.log
 - [ ] **SIGINT handler**: On CTRL+C:
-    - Insert 'halt' semephore
+    - Insert 'halt' semaphore
     - Wait up to 30 seconds for graceful shutdown
     - If timeout, SIGTERM child processes
     - Update job/migration statuses to 'halted'
@@ -363,13 +363,13 @@ The Start command has three distinct phases in the main process, plus the job pr
   7. **Store rclone command**: Update `job.rclone_command` with the built command string
   8. **Mark all job_files as started**: Update all job_file rows for this job: set `started_at = CURRENT_TIMESTAMP`, `updated_at = CURRENT_TIMESTAMP` (bulk update before rclone starts, since rclone processes the entire file list as a unit)
   9. Spawn rclone subprocess
-  10. **SIGINT handler**: On CTRL+C in child process, set a shutdown flag (don't duplicate halt semephore — main process handles that)
+  10. **SIGINT handler**: On CTRL+C in child process, set a shutdown flag (don't duplicate halt semaphore — main process handles that)
   11. **Monitor loop** (while rclone running):
       a. **Log parsing**: Parse copy.log for per-file success/failure:
          - Success pattern: `INFO  : path/to/file: Copied (new)` or `Copied (replaced existing)`
          - Failure pattern: `ERROR : path/to/file: error message here`
          - Update job_file rows accordingly (status, completed_at, failed_at, failed_reason, tries, updated_at)
-      b. **Semephore check**: query for 'halt' or 'halt__jobid__{job_id}'
+      b. **semaphore check**: query for 'halt' or 'halt__jobid__{job_id}'
          - If found: SIGTERM rclone, update job_file rows to 'halted' (set halted_at=CURRENT_TIMESTAMP), update job to 'halted', exit cleanly
       c. Every `METRIC_GENERATE_INTERVAL_SECONDS`: compute `avg_xfer_bytes_sec`, print to console, insert metric
   12. After rclone exits:
@@ -387,7 +387,7 @@ The Start command has three distinct phases in the main process, plus the job pr
 - Unit tests with mocked rclone (subprocess that writes known log output)
 - Test auto-resume: complete some job_files, restart, verify only pending files in files.txt
 - Test file list archival: verify old files.txt renamed with `_processed_` + timestamp
-- Test semephore halt: insert semephore, verify job stops cleanly
+- Test semaphore halt: insert semaphore, verify job stops cleanly
 - Test failure handling: mock rclone exit code 1, verify failed_at/failed_reason populated
 - Test SIGINT handling: send SIGINT, verify graceful shutdown within 30 seconds
 - Test retry with file list regeneration: fail some files, verify new files.txt contains only failures
@@ -408,10 +408,10 @@ The Start command has three distinct phases in the main process, plus the job pr
 
 - [ ] `handle_halt(args)` function:
   1. If `--job-id` provided:
-     - Insert semephore: `halt__jobid__{job_id}`
+     - Insert semaphore: `halt__jobid__{job_id}`
      - Print confirmation
   2. If no `--job-id`:
-     - Insert semephore: `halt`
+     - Insert semaphore: `halt`
      - Print confirmation
   3. Note: the halt is **asynchronous** — the actual stopping happens in the job process's monitor loop (Plan 4)
 
@@ -422,7 +422,7 @@ The Start command has three distinct phases in the main process, plus the job pr
   2. If none found, print message and exit (no error)
   3. Set `migration.is_aborted = 1`, `migration.aborted_at = CURRENT_TIMESTAMP`, `migration.failed_reason = 'Aborted by user'`
   4. Set `job.halted_at = CURRENT_TIMESTAMP`, `job.aborted_at = CURRENT_TIMESTAMP` for all jobs in this migration
-  5. Insert global halt semephore to signal running processes to stop
+  5. Insert global halt semaphore to signal running processes to stop
   6. Print confirmation
 
 ### `src/commands/status.py`
@@ -453,7 +453,7 @@ The Start command has three distinct phases in the main process, plus the job pr
      ```
 
 ### Verification
-- Test halt: insert semephore, verify correct row in semephore table
+- Test halt: insert semaphore, verify correct row in semaphore table
 - Test abort: create migration + jobs, abort, verify all fields updated (including aborted_at)
 - Test status: create migration with known job_file states, verify output format matches spec
 

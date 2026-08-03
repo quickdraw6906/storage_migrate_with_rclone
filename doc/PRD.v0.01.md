@@ -96,10 +96,10 @@ Parameters
 
 Actions
 - If --job-id is passed:
-  - Insert a row into the semephore table with semephore_name = 'halt__jobid__{job_id}'
+  - Insert a row into the semaphore table with semaphore_name = 'halt__jobid__{job_id}'
 - If --job-id is NOT passed:
-  - Insert a row into the semephore table with semephore_name = 'halt'
-- The halt takes effect asynchronously. Running job processes detect the semephore during their file transfer loop (see Job Process semephore check below) and set halted_at of job_file row being processed at the time.
+  - Insert a row into the semaphore table with semaphore_name = 'halt'
+- The halt takes effect asynchronously. Running job processes detect the semaphore during their file transfer loop (see Job Process semaphore check below) and set halted_at of job_file row being processed at the time.
 
 ## Command: Status
 
@@ -142,7 +142,7 @@ Features
 - If no migration defined, or no uncompleted migration that has not been aborted, then throw exception telling user to call initialize command first.
 - **Auto-resume / Restart Partitioning**: If an uncompleted migration exists (migration.completed_at IS NULL and migration.is_aborted = 0), start automatically resumes it (report the resumption of existing migration on the console). Rather than resuming or modifying existing jobs directly, the remaining non-completed files (i.e. files in `file` table that do not have `completed_at IS NOT NULL` in `job_file`) are gathered into `files-remaining.txt`. These remaining files are partitioned into N brand-new jobs (where N is the processes parameter) using the dynamic bucket query, leaving all existing job and job_file records untouched in the database for historical and reporting purposes.
 - **File list archival on resume**: For each old job with an existing `files.txt`, move it to an `aborted/` subdirectory within the job directory, renamed with a timestamp (e.g. `files.20260705T213000.txt`).
-- Clears any existing rows from the semephore table before beginning (removes stale halt signals).
+- Clears any existing rows from the semaphore table before beginning (removes stale halt signals).
 - Throws exception if no jobs defined (jobs table) or if no job_files defined (job_file table)
 - **Process Pool**: Uses a `ProcessPoolExecutor` with N workers (N = processes parameter). Jobs are submitted as work items. The pool handles scheduling and provides:
   - Backpressure handling
@@ -200,7 +200,7 @@ Features
   - **Log parsing**: Parse log lines for filepath and success/failure indication. rclone log lines contain the filepath and transfer status. Look for patterns like:
     - Success: `INFO  : path/to/file: Copied (new)` or `INFO  : path/to/file: Copied (replaced existing)`
     - Failure: `ERROR : path/to/file: error message here`
-  - **Semephore check**: On each iteration of the file transfer monitoring loop, query the semephore table for rows matching 'halt' (global) or 'halt__jobid__{job_id}' (job-specific). If found:
+  - **semaphore check**: On each iteration of the file transfer monitoring loop, query the semaphore table for rows matching 'halt' (global) or 'halt__jobid__{job_id}' (job-specific). If found:
     - Send SIGTERM to the rclone process
     - Update all in-progress job_file rows: set status = 'halted', halted_at = CURRENT_TIMESTAMP
     - Update the job row: set status = 'halted', halted_at = CURRENT_TIMESTAMP
@@ -229,8 +229,8 @@ Multiple OS processes write to the same SQLite database. To handle contention:
 
 Both the main process and job processes trap CTRL+C / SIGINT:
 - On SIGINT received:
-  1. Insert the global halt semephore ('halt') into the semephore table
-  2. Wait up to 30 seconds for running job processes to detect the semephore and exit cleanly
+  1. Insert the global halt semaphore ('halt') into the semaphore table
+  2. Wait up to 30 seconds for running job processes to detect the semaphore and exit cleanly
   3. If processes haven't exited after 30 seconds, send SIGTERM
   4. Update all running jobs: set status = 'halted', halted_at = CURRENT_TIMESTAMP
   5. Update migration: set status = 'halted', halted_at = CURRENT_TIMESTAMP

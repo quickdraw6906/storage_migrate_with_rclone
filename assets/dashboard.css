@@ -290,7 +290,45 @@ body {
     letter-spacing: 0.05em;
     padding: 0.2rem 0.6rem;
     border-radius: 9999px;
+    display: inline-block;
 }
+
+.badge-created {
+    background: rgba(59, 130, 246, 0.15);
+    color: #60a5fa;
+    border: 1px solid rgba(59, 130, 246, 0.3);
+}
+
+.badge-transferring {
+    background: rgba(16, 185, 129, 0.15);
+    color: #34d399;
+    border: 1px solid rgba(16, 185, 129, 0.3);
+}
+
+.badge-completed {
+    background: rgba(16, 185, 129, 0.15);
+    color: #34d399;
+    border: 1px solid rgba(16, 185, 129, 0.3);
+}
+
+.badge-failed {
+    background: rgba(239, 68, 68, 0.15);
+    color: #f87171;
+    border: 1px solid rgba(239, 68, 68, 0.3);
+}
+
+.badge-queued {
+    background: rgba(148, 163, 184, 0.15);
+    color: #cbd5e1;
+    border: 1px solid rgba(148, 163, 184, 0.3);
+}
+
+.badge-halted {
+    background: rgba(249, 115, 22, 0.15);
+    color: #fb923c;
+    border: 1px solid rgba(249, 115, 22, 0.3);
+}
+
 
 .job-meta-row {
     font-size: 0.75rem;
@@ -413,4 +451,95 @@ body {
     fill: #f8fafc !important;
     color: #f8fafc !important;
     border-color: #f8fafc transparent transparent !important;
+}
+
+/* Histogram Collapsible Panel Styles */
+.histogram-expand-panel {
+    border-top: 1px solid rgba(255, 255, 255, 0.08);
+    margin-top: 1.5rem;
+    padding-top: 1rem;
+}
+
+.collapse-toggle-btn {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    cursor: pointer;
+    padding: 0.5rem 0.75rem;
+    background: rgba(255, 255, 255, 0.03);
+    border-radius: 8px;
+    border: 1px solid rgba(255, 255, 255, 0.05);
+    color: #a5b4fc;
+    font-size: 0.85rem;
+    font-weight: 600;
+    transition: all 0.2s ease-in-out;
+}
+
+.collapse-toggle-btn:hover {
+    color: #818cf8;
+    background: rgba(255, 255, 255, 0.05);
+    border-color: rgba(99, 102, 241, 0.2);
+}
+
+.expand-title {
+    letter-spacing: 0.02em;
+}
+
+.collapse-chevron {
+    font-size: 0.7rem;
+    transition: transform 0.2s ease-in-out;
+}
+
+.collapse-body-content {
+    padding: 1.25rem 0.5rem 0.5rem 0.5rem;
+}
+
+.selector-bar {
+    display: flex;
+    align-items: center;
+    gap: 1rem;
+    margin-bottom: 0.5rem;
+}
+
+.selector-label {
+    font-size: 0.8rem;
+    color: #94a3b8;
+    font-weight: 500;
+}
+
+.custom-radio-container {
+    display: flex;
+    /*gap: 1.5rem;*/
+}
+
+.custom-radio-label {
+    display: flex;
+    align-items: center;
+    gap: 0.4rem;
+    font-size: 0.8rem;
+    color: #e2e8f0;
+    cursor: pointer;
+    font-weight: 500;
+}
+
+.custom-radio-input {
+    accent-color: #6366f1;
+    cursor: pointer;
+}
+
+/* From radioitems.css (added margin-left) */
+.dash-options-list-option.dash-radioitems-inline {
+    display: inline-flex;
+    margin-right: calc(var(--Dash-Spacing) * 4);
+    margin-left: 5px;
+}
+
+/* Make modals take up the full width */
+.modal-dialog,
+.modal-dialog.modal-lg,
+.modal-dialog.modal-xl,
+#log-modal .modal-dialog,
+#files-modal .modal-dialog {
+    max-width: 96% !important;
+    width: 96% !important;
 }

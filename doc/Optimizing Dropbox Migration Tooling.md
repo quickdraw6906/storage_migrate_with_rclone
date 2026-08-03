@@ -177,7 +177,7 @@ Log lines should be parsed for filepath and some indication of success or failur
 
 Update references to /jobs folder. This folder should be nested inside a migrations folder, inside a folder named migration.{migration_id}.YYYYMMDDTHHMMSS
 
-Rename semaphore to semephore
+Rename semaphore to semaphore
 
 No versioning of SQLite schema supported. Database will be dropped and recreated (migration history lost).
 
@@ -194,7 +194,7 @@ Add Proposal D (WAL Mode + Connection Pooling for SQLite) to the implementation 
 
 Add the SQLite Concurrency Strategy to PRD and plan. 
 
-Trap CTRL+C / SIGINT (main process and job processes). Issue the halt semephore, wait up to 30 seonds to exit cleanly. Update the migration and job statuses to halted and set halted_at = CURRENT_TIMESTAMP. 
+Trap CTRL+C / SIGINT (main process and job processes). Issue the halt semaphore, wait up to 30 seonds to exit cleanly. Update the migration and job statuses to halted and set halted_at = CURRENT_TIMESTAMP. 
 
 Add spec to start command. Edit jobs to set status to 'queued', restarted_at to CURRENT_TIMESTAMP, and the following columns to NULL: failed_at, failed_reason, halted_at, completed_at.
 
@@ -268,11 +268,11 @@ Schema validates successfully. Here's a summary of all changes made:
 - **File list archival on resume** — old files.txt moved to `aborted/` with timestamp
 - Re-queue spec: set status='queued', restarted_at, NULL out failed/halted/completed columns
 - **SQLite Concurrency Strategy** with WAL mode + exponential retry backoff
-- **SIGINT handling** — halt semephore, 30s graceful shutdown, status updates
+- **SIGINT handling** — halt semaphore, 30s graceful shutdown, status updates
 - **Process Monitoring & Health Checks** — stalled detection, zombie detection, ETA
 - **Error handling** — throw/catch, update failed_at + failed_reason at all levels
 - Job directories nested under `migrations/migration.{id}.YYYYMMDDTHHMMSS/`
-- `semephore` spelling preserved per user preference
+- `semaphore` spelling preserved per user preference
 - rclone log parsing spec (success: `Copied (new)`, failure: `ERROR :`)
 - No schema versioning — drop and recreate
 

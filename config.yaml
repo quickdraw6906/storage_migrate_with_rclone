@@ -1,0 +1,37 @@
+
+# Database file name
+DB_FILE: "cloud_files_migration.sqlite"
+
+# Performance logging / metric generate interval
+METRIC_GENERATE_INTERVAL_SECONDS: 30
+LOG_SQL_LONG_WRITE_THRESHOLD_MS: 500
+
+# Retries and parallel processes defaults
+DEFAULT_RETRIES: 3
+DEFAULT_PROCESSES: 1
+DEFAULT_LOG_LEVEL: 1
+DEFAULT_DEBUG_LEVEL: 1
+DEFAULT_MAX_JOB_RETRIES: 10
+
+# Directory templates
+MIGRATION_DIR_TEMPLATE: "migrations/migration.{migration_id}.{timestamp}"
+JOB_DIR_TEMPLATE: "{migration_dir}/jobs/job_{job_id}"
+
+# Semaphore names
+semaphore_HALT: "halt"
+semaphore_HALT_JOB_TEMPLATE: "halt__jobid__{job_id}"
+
+# Thresholds and shutdown timeouts
+SIGINT_GRACEFUL_SHUTDOWN_SECONDS: 30
+STALLED_JOB_THRESHOLD_SECONDS: 300
+
+# Database retry backoff settings
+DB_RETRY_BASE_MS: 50
+DB_RETRY_MAX_ATTEMPTS: 0
+
+# Rclone log levels
+RCLONE_LOG_LEVEL: "INFO"
+RCLONE_STATS_LEVEL: "DEBUG"
+
+# Monitoring loop settings
+MONITORING_LOOP_SLEEP_SECONDS: 1

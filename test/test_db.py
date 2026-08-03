@@ -21,9 +21,9 @@ from src.db import (
     bulk_insert_files,
     get_bucket_assignments,
     get_untransferred_file_ids,
-    insert_semephore,
-    check_semephore,
-    clear_semephores,
+    insert_semaphore,
+    check_semaphore,
+    clear_semaphores,
     insert_metric,
     halt_uncompleted_old_jobs,
 )
@@ -53,7 +53,7 @@ class TestDatabaseLayer(unittest.TestCase):
         self.assertIn("job", tables)
         self.assertIn("job_file", tables)
         self.assertIn("file", tables)
-        self.assertIn("semephore", tables)
+        self.assertIn("semaphore", tables)
         self.assertIn("perf_metric", tables)
 
     def test_migration_crud(self):
@@ -123,12 +123,12 @@ class TestDatabaseLayer(unittest.TestCase):
         self.assertEqual(len(pending), 1)
 
     def test_semaphore(self):
-        insert_semephore(self.conn, "halt")
-        self.assertTrue(check_semephore(self.conn, ["halt"]))
-        self.assertFalse(check_semephore(self.conn, ["halt__jobid__1"]))
+        insert_semaphore(self.conn, "halt")
+        self.assertTrue(check_semaphore(self.conn, ["halt"]))
+        self.assertFalse(check_semaphore(self.conn, ["halt__jobid__1"]))
         
-        clear_semephores(self.conn)
-        self.assertFalse(check_semephore(self.conn, ["halt"]))
+        clear_semaphores(self.conn)
+        self.assertFalse(check_semaphore(self.conn, ["halt"]))
 
     def test_bucket_assignments(self):
         m_id = insert_migration(self.conn, "paths.txt", "dropbox", "drive", 1, 10)

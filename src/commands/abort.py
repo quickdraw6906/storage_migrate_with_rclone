@@ -1,5 +1,5 @@
 import sys
-from src.db import get_connection, get_active_migration, abort_migration, insert_semephore, close_connection
+from src.db import get_connection, get_active_migration, abort_migration, insert_semaphore, close_connection
 import src.constants as const
 
 def handle_abort(args):
@@ -19,7 +19,7 @@ def handle_abort(args):
     abort_migration(conn, migration_id)
     
     # Insert global halt semaphore to signal running processes to terminate immediately
-    insert_semephore(conn, const.SEMEPHORE_HALT)
+    insert_semaphore(conn, const.semaphore_HALT)
     
     print(f"Migration ID {migration_id} has been aborted. Halt signal dispatched to all workers.")
     close_connection(conn)

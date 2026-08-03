@@ -20,6 +20,20 @@ def run_job(job_id: int, db_path: str, migration_dir: str, source: str, destinat
     if debug:
         db.set_debug_sql_logging(True)
     conn = db.get_connection(db_path)
+    
+    # Check semaphore before doing anything else
+    if db.check_semaphore(conn, ["halt", f"halt__jobid__{job_id}"]):
+        log("WARN", job_id, "Halt semaphore detected on start. Marking job as halted and exiting...")
+        db.halt_job_files(conn, job_id)
+        db.update_job(
+            conn, 
+            job_id, 
+            status='halted', 
+            halted_at=datetime_now_str()
+        )
+        db.close_connection(conn)
+        return
+
     pid = os.getpid()
     log("INFO", job_id, f"Spawned process (PID: {pid}).")
     
@@ -64,7 +78,6 @@ def run_job(job_id: int, db_path: str, migration_dir: str, source: str, destinat
     pending_files = db.get_pending_job_files(conn, job_id)
     if not pending_files:
         db.update_job(conn, job_id, status='completed', completed_at=datetime_now_str())
-        db.close_connection(conn)
         return
         
     # 4. Write new files.txt
@@ -137,14 +150,13 @@ def run_job(job_id: int, db_path: str, migration_dir: str, source: str, destinat
             ret_code = process.poll()
             
             # Semaphore check
-            if db.check_semephore(conn, ["halt", f"halt__jobid__{job_id}"]):
+            if db.check_semaphore(conn, ["halt", f"halt__jobid__{job_id}"]):
                 log("WARN", job_id, "Halt semaphore detected. Terminating rclone...")
                 terminate_process(process)
                 
                 # Mark started, non-completed job_files as halted inside transaction
                 db.halt_job_files(conn, job_id)
                 db.update_job(conn, job_id, status='halted', halted_at=datetime_now_str())
-                db.close_connection(conn)
                 return
                 
             # Log metrics

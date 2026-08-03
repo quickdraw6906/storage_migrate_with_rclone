@@ -27,6 +27,8 @@ class CustomArgumentParser(argparse.ArgumentParser):
         sys.exit(2)
 
 def main(argv: List[str] = None):
+    # Load configuration from config.yaml at the root of the project
+    const.load_config()
     if argv is None:
         argv = sys.argv[1:]
     parent_parser = argparse.ArgumentParser(add_help=False)

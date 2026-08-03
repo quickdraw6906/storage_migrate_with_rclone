@@ -7,6 +7,7 @@ from typing import List, Dict, Any, Optional
 import dash
 from dash import html, dcc, Input, Output, State, MATCH, ALL, callback_context
 import dash_bootstrap_components as dbc
+import plotly.graph_objects as go
 
 import src.db as db
 import src.constants as const
@@ -96,24 +97,37 @@ def get_migration_details(db_path: str, migration_id: int) -> Optional[Dict[str,
 def get_overall_stats(db_path: str, migration_id: int) -> Dict[str, Any]:
     conn = db.get_connection(db_path)
     try:
-        # File counters aggregated from file table with job_file status joins
-        row_files = conn.execute(
+        # 1. Get totals directly from file table (lightweight index-friendly scan)
+        row_totals = conn.execute(
+            """
+            SELECT COUNT(id) as total_files, SUM(size_bytes_source) as total_size
+            FROM file
+            WHERE migration_id = ?
+            """,
+            (migration_id,)
+        ).fetchone()
+        
+        total_files = row_totals['total_files'] or 0
+        total_size = row_totals['total_size'] or 0
+
+        # 2. Get completed and failed file stats from job_file
+        row_stats = conn.execute(
             """
             SELECT 
-                COUNT(id) as total_files,
-                SUM(size_bytes_source) as total_size,
-                SUM(CASE WHEN file_state = 3 THEN 1 ELSE 0 END) as completed_files,
-                SUM(CASE WHEN file_state = 3 THEN size_bytes_source ELSE 0 END) as completed_size,
-                SUM(CASE WHEN file_state = 2 THEN 1 ELSE 0 END) as failed_files,
-                SUM(CASE WHEN file_state = 2 THEN size_bytes_source ELSE 0 END) as failed_size
+                COUNT(CASE WHEN file_status = 'completed' THEN 1 END) as completed_files,
+                SUM(CASE WHEN file_status = 'completed' THEN size_bytes_source ELSE 0 END) as completed_size,
+                COUNT(CASE WHEN file_status = 'failed' THEN 1 END) as failed_files,
+                SUM(CASE WHEN file_status = 'failed' THEN size_bytes_source ELSE 0 END) as failed_size
             FROM (
                 SELECT 
                     f.id,
                     f.size_bytes_source,
-                    MAX(CASE WHEN jf.status = 'completed' THEN 3
-                             WHEN jf.status = 'failed' THEN 2
-                             WHEN jf.status IS NOT NULL THEN 1
-                             ELSE 0 END) as file_state
+                    CASE 
+                        WHEN SUM(CASE WHEN jf.status = 'completed' THEN 1 ELSE 0 END) > 0 THEN 'completed'
+                        WHEN SUM(CASE WHEN jf.status = 'failed' THEN 1 ELSE 0 END) > 0 THEN 'failed'
+                        WHEN SUM(CASE WHEN jf.status = 'halted' THEN 1 ELSE 0 END) > 0 THEN 'halted'
+                        ELSE 'pending'
+                    END as file_status
                 FROM file f
                 LEFT JOIN job_file jf ON f.id = jf.file_id
                 WHERE f.migration_id = ?
@@ -122,13 +136,11 @@ def get_overall_stats(db_path: str, migration_id: int) -> Dict[str, Any]:
             """,
             (migration_id,)
         ).fetchone()
-        
-        total_files = row_files['total_files'] or 0
-        total_size = row_files['total_size'] or 0
-        completed_files = row_files['completed_files'] or 0
-        completed_size = row_files['completed_size'] or 0
-        failed_files = row_files['failed_files'] or 0
-        failed_size = row_files['failed_size'] or 0
+
+        completed_files = row_stats['completed_files'] or 0
+        completed_size = row_stats['completed_size'] or 0
+        failed_files = row_stats['failed_files'] or 0
+        failed_size = row_stats['failed_size'] or 0
 
         return {
             'total_files': total_files,
@@ -230,6 +242,28 @@ def get_job_file_details(db_path: str, job_id: int) -> List[Dict[str, Any]]:
     finally:
         db.close_connection(conn)
 
+def get_job_distribution_data(db_path: str, migration_id: int) -> List[Dict[str, Any]]:
+    conn = db.get_connection(db_path)
+    try:
+        cursor = conn.execute(
+            """
+            SELECT 
+                j.id as job_id,
+                (SELECT COUNT(*) FROM job_file WHERE job_id = j.id) as total_files,
+                (SELECT COALESCE(SUM(f.size_bytes_source), 0) FROM job_file jf 
+                 JOIN file f ON jf.file_id = f.id WHERE jf.job_id = j.id) as total_bytes
+            FROM job j
+            WHERE j.migration_id = ?
+            ORDER BY j.id ASC
+            """,
+            (migration_id,)
+        )
+        return [dict(r) for r in cursor.fetchall()]
+    except Exception:
+        return []
+    finally:
+        db.close_connection(conn)
+
 # ----------------- MAIN APP LAUNCHER -----------------
 
 def handle_dashboard(args):
@@ -295,18 +329,6 @@ def handle_dashboard(args):
                             )
                         ], className="control-item"),
                         
-                        # Toggle Switch for Halted Jobs
-                        html.Div([
-                            html.Label("\u00a0", className="control-label"),
-                            dbc.Checklist(
-                                id='show-halted-toggle',
-                                options=[{'label': 'Show halted jobs', 'value': 'show'}],
-                                value=[],
-                                switch=True,
-                                style={'marginTop': '0.45rem', 'color': '#94a3b8', 'fontWeight': '500'}
-                            )
-                        ], className="control-item"),
-                        
                         # Force Refresh Button
                         html.Div([
                             html.Label("\u00a0", className="control-label"),
@@ -324,12 +346,67 @@ def handle_dashboard(args):
                                     'marginTop': '0.1rem'
                                 }
                             )
+                        ], className="control-item"),
+                        
+                        # Halt Button
+                        html.Div([
+                            html.Label("\u00a0", className="control-label"),
+                            dbc.Button(
+                                "Halt",
+                                id='halt-btn',
+                                color="danger",
+                                size="sm",
+                                style={
+                                    'backgroundColor': '#ef4444',
+                                    'border': 'none',
+                                    'borderRadius': '8px',
+                                    'padding': '0.55rem 1.25rem',
+                                    'fontWeight': '600',
+                                    'marginTop': '0.1rem'
+                                }
+                            )
                         ], className="control-item")
                     ], className="controls-container")
                 ], className="title-container"),
                 
                 # Overall Stats Row
-                html.Div(id='overall-stats-banner', className="stats-banner")
+                html.Div(id='overall-stats-banner', className="stats-banner"),
+
+                # Collapsible Histogram Panel
+                html.Div([
+                    html.Div([
+                        html.Span("Job Size Distributions (Histogram)", className="expand-title"),
+                        html.Span("\u25bc", id="collapse-chevron", className="collapse-chevron")
+                    ], id="histogram-collapse-toggle", className="collapse-toggle-btn"),
+                    
+                    dbc.Collapse([
+                        html.Div([
+                            # Dimension Selector
+                            html.Div([
+                                html.Span("Select Dimension:", className="selector-label"),
+                                dcc.RadioItems(
+                                    id='histogram-dimension',
+                                    options=[
+                                        {'label': 'Job Files', 'value': 'files'},
+                                        {'label': 'Job Bytes', 'value': 'bytes'}
+                                    ],
+                                    value='files',
+                                    inline=True,
+                                    inputClassName="custom-radio-input",
+                                    labelClassName="custom-radio-label",
+                                    className="custom-radio-container"
+                                )
+                            ], className="selector-bar"),
+                            
+                            # Graph
+                            dcc.Graph(
+                                id='job-distribution-histogram',
+                                config={'displayModeBar': False},
+                                style={'height': '300px'}
+                            )
+                        ], className="collapse-body-content")
+                    ], id="histogram-collapse", is_open=False)
+                ], className="histogram-expand-panel")
             ], className="glass-header"),
             
             # Jobs Grid Section
@@ -386,10 +463,10 @@ def handle_dashboard(args):
     @app.callback(
         Output('migration-picker', 'options'),
         Output('migration-picker', 'value'),
-        Input('refresh-interval', 'n_intervals'),
+        Input('force-refresh-btn', 'n_clicks'),
         State('migration-picker', 'value')
     )
-    def populate_migrations(n_intervals, current_value):
+    def populate_migrations(n_clicks, current_value):
         migrations = get_migrations_list(db_path)
         if not migrations:
             return [], None
@@ -409,12 +486,19 @@ def handle_dashboard(args):
     @app.callback(
         Output('refresh-interval', 'interval'),
         Output('refresh-interval', 'disabled'),
-        Input('refresh-interval-selector', 'value')
+        Output('refresh-interval-selector', 'disabled'),
+        Input('refresh-interval-selector', 'value'),
+        Input('log-modal', 'is_open'),
+        Input('files-modal', 'is_open')
     )
-    def set_interval_rate(value):
+    def set_interval_rate(value, log_modal_open, files_modal_open):
+        is_modal_open = bool(log_modal_open or files_modal_open)
+        if is_modal_open:
+            return 5000, True, True
+            
         if value == 0:
-            return 5000, True  # Disabled (doesn't fire), but default internal set to 5s
-        return value, False
+            return 5000, True, False
+        return value, False, False
 
     # 3. Handle page updates (Stats banner and jobs cards grid)
     @app.callback(
@@ -422,10 +506,9 @@ def handle_dashboard(args):
         Output('jobs-grid-container', 'children'),
         Input('migration-picker', 'value'),
         Input('refresh-interval', 'n_intervals'),
-        Input('force-refresh-btn', 'n_clicks'),
-        Input('show-halted-toggle', 'value')
+        Input('force-refresh-btn', 'n_clicks')
     )
-    def update_dashboard_data(migration_id, n_intervals, n_clicks, show_halted):
+    def update_dashboard_data(migration_id, n_intervals, n_clicks):
         if migration_id is None:
             return (
                 html.Div("No migration selected.", style={'color': '#94a3b8'}),
@@ -451,6 +534,22 @@ def handle_dashboard(args):
         
         progress_pct = (comp_f / total_f * 100.0) if total_f > 0 else 0.0
         
+        # Estimate remaining time
+        eta_seconds = None
+        if mig['started_at'] and stats['completed_size'] > 0:
+            try:
+                from datetime import datetime
+                started_dt = datetime.strptime(mig['started_at'], "%Y-%m-%d %H:%M:%S")
+                now_dt = datetime.utcnow()
+                elapsed_seconds = (now_dt - started_dt).total_seconds()
+                if elapsed_seconds > 2:
+                    speed = stats['completed_size'] / elapsed_seconds
+                    remaining_bytes = max(0, stats['total_size'] - stats['completed_size'])
+                    if speed > 0 and remaining_bytes > 0:
+                        eta_seconds = remaining_bytes / speed
+            except Exception:
+                pass
+
         # Setup Status Indicators classes
         # 'created', 'spawing_jobs', 'monitoring', 'halted', 'completed', 'failed'
         state_class = "state-created"
@@ -490,7 +589,7 @@ def handle_dashboard(args):
                     )
                 ], className="custom-progress-bg"),
                 html.Div(
-                    f"{format_size(stats['completed_size'])} of {format_size(stats['total_size'])} transferred",
+                    f"{format_size(stats['completed_size'])} of {format_size(stats['total_size'])} transferred" + (f" | Est. Remaining: {format_duration(eta_seconds)}" if eta_seconds is not None else ""),
                     style={'fontSize': '0.7rem', 'color': '#64748b', 'marginTop': '0.25rem', 'textAlign': 'right'}
                 )
             ], className="progress-container"),
@@ -518,20 +617,50 @@ def handle_dashboard(args):
         
         # Get Job Cards Details
         jobs = get_jobs_list(db_path, migration_id)
-        if not show_halted or 'show' not in show_halted:
-            jobs = [j for j in jobs if j['status'] != 'halted']
 
         if not jobs:
-            msg = "No jobs have been created for this migration yet." if not get_jobs_list(db_path, migration_id) else "No active or non-halted jobs found."
+            msg = "No jobs have been created for this migration yet."
             return stats_banner_children, html.Div(
                 msg,
                 style={'gridColumn': '1 / -1', 'textAlign': 'center', 'padding': '3rem', 'color': '#64748b'}
             )
+
+        # Query all semaphores to find which jobs have been halted
+        halted_job_ids = set()
+        global_halt = False
+        conn = db.get_connection(db_path)
+        try:
+            cursor_sem = conn.execute("SELECT semaphore_name FROM semaphore")
+            for row in cursor_sem.fetchall():
+                name = row['semaphore_name']
+                if name == 'halt':
+                    global_halt = True
+                elif name.startswith('halt__jobid__'):
+                    try:
+                        halted_job_ids.add(int(name.split('__')[-1]))
+                    except ValueError:
+                        pass
+        except Exception:
+            pass
+        finally:
+            db.close_connection(conn)
             
         jobs_cards = []
         for j in jobs:
             j_id = j['id']
             j_status = j['status']
+            
+            job_halt_disabled = j_status in ('completed', 'failed', 'halted') or j_id in halted_job_ids or global_halt
+            job_halt_text = "Halted" if (j_status == 'halted' or j_id in halted_job_ids or global_halt) else "Halt"
+            job_halt_style = {
+                'backgroundColor': '#475569', 
+                'border': 'none', 
+                'opacity': '0.6', 
+                'cursor': 'not-allowed'
+            } if job_halt_disabled else {
+                'backgroundColor': '#ef4444', 
+                'border': 'none'
+            }
             j_total_f = j['total_files']
             j_comp_f = j['completed_files']
             j_fail_f = j['failed_files']
@@ -621,7 +750,7 @@ def handle_dashboard(args):
                 # Action Buttons
                 html.Div([
                     dbc.Button(
-                        "View Logs",
+                        "Logs...",
                         id={'type': 'view-log-btn', 'index': j_id},
                         color="outline-light",
                         size="sm",
@@ -629,12 +758,21 @@ def handle_dashboard(args):
                         style={'borderColor': 'rgba(255, 255, 255, 0.15)'}
                     ),
                     dbc.Button(
-                        "View Files",
+                        "Files...",
                         id={'type': 'view-files-btn', 'index': j_id},
                         color="indigo",
                         size="sm",
                         className="job-btn",
-                        style={'backgroundColor': '#6366f1', 'border': 'none'}
+                        style={'borderColor': 'rgba(255, 255, 255, 0.15)'}
+                    ),
+                    dbc.Button(
+                        job_halt_text,
+                        id={'type': 'halt-job-btn', 'index': j_id},
+                        color="danger",
+                        size="sm",
+                        className="job-btn",
+                        disabled=job_halt_disabled,
+                        style=job_halt_style
                     )
                 ], className="job-footer-buttons")
                 
@@ -802,6 +940,219 @@ def handle_dashboard(args):
         
         modal_title = f"File Transfers Details \u2014 Job #{job_id} ({len(files)} total files)"
         return True, modal_title, file_table
+
+    # 6. Callback to toggle histogram collapsible panel
+    @app.callback(
+        Output('histogram-collapse', 'is_open'),
+        Output('collapse-chevron', 'children'),
+        Input('histogram-collapse-toggle', 'n_clicks'),
+        State('histogram-collapse', 'is_open'),
+        prevent_initial_call=True
+    )
+    def toggle_histogram_collapse(n_clicks, is_open):
+        if is_open:
+            return False, "\u25bc"
+        return True, "\u25b2"
+
+    # 7. Callback to update job size distribution histogram
+    @app.callback(
+        Output('job-distribution-histogram', 'figure'),
+        Input('migration-picker', 'value'),
+        Input('histogram-dimension', 'value'),
+        Input('refresh-interval', 'n_intervals'),
+        Input('force-refresh-btn', 'n_clicks'),
+        Input('histogram-collapse', 'is_open')
+    )
+    def update_histogram(migration_id, dimension, n_intervals, n_clicks, is_open):
+        import plotly.graph_objects as go
+        if not is_open:
+            return go.Figure()
+            
+        if migration_id is None:
+            return go.Figure()
+            
+        data = get_job_distribution_data(db_path, migration_id)
+        if not data:
+            fig = go.Figure()
+            fig.update_layout(
+                paper_bgcolor='rgba(0,0,0,0)',
+                plot_bgcolor='rgba(0,0,0,0)',
+                xaxis={'visible': False},
+                yaxis={'visible': False},
+                annotations=[{
+                    'text': 'No job data available for distribution',
+                    'xref': 'paper',
+                    'yref': 'paper',
+                    'showarrow': False,
+                    'font': {'size': 14, 'color': '#64748b'}
+                }]
+            )
+            return fig
+            
+        if dimension == 'bytes':
+            values = [d['total_bytes'] for d in data]
+            x_title = "Job Size (Bytes)"
+            color = '#8b5cf6'  # Purple-ish
+            hovertemplate = "<b>Range:</b> %{x}<br><b>Count:</b> %{y}<extra></extra>"
+        else:
+            values = [d['total_files'] for d in data]
+            x_title = "Files per Job"
+            color = '#6366f1'  # Indigo
+            hovertemplate = "<b>Range:</b> %{x}<br><b>Count:</b> %{y}<extra></extra>"
+            
+        fig = go.Figure(data=[go.Histogram(
+            x=values,
+            marker_color=color,
+            marker_line_width=1.5,
+            marker_line_color='rgba(255, 255, 255, 0.15)',
+            hovertemplate=hovertemplate,
+            opacity=0.85
+        )])
+        
+        fig.update_layout(
+            margin={'l': 40, 'r': 20, 't': 15, 'b': 40},
+            paper_bgcolor='rgba(0,0,0,0)',
+            plot_bgcolor='rgba(0,0,0,0)',
+            xaxis={
+                'title': {
+                    'text': x_title,
+                    'font': {'color': '#94a3b8', 'size': 11}
+                },
+                'tickfont': {'color': '#64748b', 'size': 10},
+                'gridcolor': 'rgba(255, 255, 255, 0.05)',
+                'zeroline': False
+            },
+            yaxis={
+                'title': {
+                    'text': "Number of Jobs",
+                    'font': {'color': '#94a3b8', 'size': 11}
+                },
+                'tickfont': {'color': '#64748b', 'size': 10},
+                'gridcolor': 'rgba(255, 255, 255, 0.05)',
+                'zeroline': False,
+                'dtick': 1
+            },
+            hoverlabel={
+                'bgcolor': '#0f172a',
+                'bordercolor': 'rgba(255, 255, 255, 0.15)',
+                'font': {'color': '#f8fafc'}
+            },
+            bargap=0.08
+        )
+        
+        if dimension == 'bytes':
+            fig.update_layout(xaxis={'tickformat': '.3s'})
+            
+        return fig
+
+    # 8. Callback to handle Halt button click and update its status
+    @app.callback(
+        Output('halt-btn', 'disabled'),
+        Output('halt-btn', 'children'),
+        Output('halt-btn', 'style'),
+        Input('halt-btn', 'n_clicks'),
+        Input('refresh-interval', 'n_intervals'),
+        Input('force-refresh-btn', 'n_clicks'),
+        State('migration-picker', 'value'),
+        State('halt-btn', 'disabled')
+    )
+    def handle_halt_click(n_clicks, n_intervals, force_clicks, migration_id, currently_disabled):
+        ctx = callback_context
+        triggered_id = ctx.triggered[0]['prop_id'] if ctx.triggered else None
+        
+        # If clicked and not already disabled, insert the halt semaphore
+        if triggered_id == 'halt-btn.n_clicks' and n_clicks and not currently_disabled:
+            conn = db.get_connection(db_path)
+            try:
+                db.insert_semaphore(conn, "halt")
+            except Exception as e:
+                print(f"Error inserting halt semaphore: {e}", file=sys.stderr)
+            finally:
+                db.close_connection(conn)
+                
+        # Check if halt semaphore exists in database to disable the button
+        conn = db.get_connection(db_path)
+        is_halted = False
+        try:
+            is_halted = db.check_semaphore(conn, ["halt"])
+        except Exception:
+            pass
+        finally:
+            db.close_connection(conn)
+            
+        # Check if the status of all jobs is 'created'
+        all_created = False
+        if migration_id is not None:
+            conn = db.get_connection(db_path)
+            try:
+                cursor = conn.execute("SELECT status FROM job WHERE migration_id = ?", (migration_id,))
+                statuses = [row['status'] for row in cursor.fetchall()]
+                if statuses and all(status == 'created' for status in statuses):
+                    all_created = True
+            except Exception:
+                pass
+            finally:
+                db.close_connection(conn)
+
+        if is_halted:
+            return True, "Halted", {
+                'backgroundColor': '#475569',
+                'border': 'none',
+                'borderRadius': '8px',
+                'padding': '0.55rem 1.25rem',
+                'fontWeight': '600',
+                'marginTop': '0.1rem',
+                'cursor': 'not-allowed',
+                'opacity': '0.6'
+            }
+        elif all_created:
+            return True, "Halt", {
+                'backgroundColor': '#475569',
+                'border': 'none',
+                'borderRadius': '8px',
+                'padding': '0.55rem 1.25rem',
+                'fontWeight': '600',
+                'marginTop': '0.1rem',
+                'cursor': 'not-allowed',
+                'opacity': '0.6'
+            }
+        else:
+            return False, "Halt", {
+                'backgroundColor': '#ef4444',
+                'border': 'none',
+                'borderRadius': '8px',
+                'padding': '0.55rem 1.25rem',
+                'fontWeight': '600',
+                'marginTop': '0.1rem'
+            }
+
+    # 9. Callback to handle job-specific Halt button clicks
+    @app.callback(
+        Output({'type': 'halt-job-btn', 'index': MATCH}, 'disabled'),
+        Output({'type': 'halt-job-btn', 'index': MATCH}, 'children'),
+        Output({'type': 'halt-job-btn', 'index': MATCH}, 'style'),
+        Input({'type': 'halt-job-btn', 'index': MATCH}, 'n_clicks'),
+        State({'type': 'halt-job-btn', 'index': MATCH}, 'id'),
+        State({'type': 'halt-job-btn', 'index': MATCH}, 'disabled'),
+        prevent_initial_call=True
+    )
+    def handle_job_halt_click(n_clicks, button_id, currently_disabled):
+        if n_clicks and not currently_disabled:
+            job_id = button_id['index']
+            conn = db.get_connection(db_path)
+            try:
+                db.insert_semaphore(conn, f"halt__jobid__{job_id}")
+            except Exception as e:
+                print(f"Error inserting job-specific halt semaphore: {e}", file=sys.stderr)
+            finally:
+                db.close_connection(conn)
+                
+        return True, "Halted", {
+            'backgroundColor': '#475569',
+            'border': 'none',
+            'opacity': '0.6',
+            'cursor': 'not-allowed'
+        }
 
     # Run the server
     app.run(debug=False, port=port, host=host)
