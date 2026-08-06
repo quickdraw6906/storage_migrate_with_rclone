@@ -100,6 +100,8 @@ def main(argv: List[str] = None):
     parser_start.add_argument("-r", "--retries", type=int, default=const.DEFAULT_RETRIES, help="Value passed to rclone --retries parameter")
     parser_start.add_argument("-n", "--is-dry-run", action="store_true", help="Print command and queue jobs instead of executing them")
     parser_start.add_argument("-m", "--tail-method", choices=["cmux", "tmux"], help="Method used to monitor log panes in real-time (cmux or tmux)")
+    parser_start.add_argument("-k", "--keep-jobs", action="store_true", help="Keep existing jobs on resume and reset their status to created")
+    parser_start.add_argument("-o", "--only", type=int, default=None, help="The only job ID to start. Other jobs will be marked halted.")
     
     # Subcommand: halt
     parser_halt = subparsers.add_parser(

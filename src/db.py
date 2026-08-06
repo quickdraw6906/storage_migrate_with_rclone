@@ -778,8 +778,13 @@ def copy_files_to_new_migration(conn, new_migration_id: int, old_migration_id: i
             SELECT ?, filepath, basename, path, modifed_at, size_bytes_source
             FROM file
             WHERE migration_id = ?
+            AND id NOT IN (
+                SELECT file_id FROM job_file 
+                WHERE migration_id = ?
+                AND job_file.status = 'completed'
+            )
             """,
-            (new_migration_id, old_migration_id)
+            (new_migration_id, old_migration_id, old_migration_id)
         )
     run_write_transaction(conn, _action, migration_id=new_migration_id)
 

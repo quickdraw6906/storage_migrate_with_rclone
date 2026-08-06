@@ -344,7 +344,7 @@ body {
 
 .job-stats-table {
     display: grid;
-    grid-template-columns: repeat(4, 1fr);
+    grid-template-columns: repeat(5, 1fr);
     gap: 0.5rem;
     background: rgba(15, 23, 42, 0.4);
     border-radius: 8px;
@@ -429,15 +429,20 @@ body {
 .custom-table {
     color: #e2e8f0 !important;
     font-size: 0.8rem;
+    border-collapse: collapse !important;
 }
 .custom-table th {
-    background-color: rgba(15, 23, 42, 0.8) !important;
-    border-bottom: 1px solid rgba(255, 255, 255, 0.1) !important;
-    color: #94a3b8 !important;
+    background-color: #1e293b !important;
+    border-bottom: 2px solid rgba(255, 255, 255, 0.12) !important;
+    color: #f1f5f9 !important;
     font-weight: 600;
+    padding: 0.85rem 1rem !important;
+    vertical-align: middle !important;
 }
 .custom-table td {
     border-bottom: 1px solid rgba(255, 255, 255, 0.05) !important;
+    padding: 0.85rem 1rem !important;
+    vertical-align: middle !important;
 }
 
 /* Style the dropdown arrows/chevrons to be white */
@@ -542,4 +547,126 @@ body {
 #files-modal .modal-dialog {
     max-width: 96% !important;
     width: 96% !important;
+}
+
+/* Glassmorphic Footer */
+.glass-footer {
+    background: linear-gradient(135deg, rgba(30, 41, 59, 0.7) 0%, rgba(15, 23, 42, 0.8) 100%);
+    backdrop-filter: blur(16px);
+    -webkit-backdrop-filter: blur(16px);
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    border-radius: 12px;
+    padding: 1rem 1.5rem;
+    margin-top: 3rem;
+    margin-bottom: 1rem;
+    box-shadow: 0 -4px 32px 0 rgba(0, 0, 0, 0.2);
+}
+
+.footer-content {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 1rem;
+    font-size: 0.8rem;
+}
+
+.footer-status {
+    font-weight: 600;
+    padding: 0.25rem 0.75rem;
+    border-radius: 9999px;
+    transition: all 0.3s ease;
+}
+
+/* Default initial loading state (Blue theme) */
+#dashboard-footer-status {
+    color: #60a5fa;
+    background-color: rgba(96, 165, 250, 0.1);
+    border: 1px solid rgba(96, 165, 250, 0.2);
+}
+#dashboard-footer-status .status-init {
+    display: inline;
+}
+#dashboard-footer-status .status-ready,
+#dashboard-footer-status .status-loading-stats,
+#dashboard-footer-status .status-loading-files,
+#dashboard-footer-status .status-loading-transfers {
+    display: none;
+}
+
+/* Ready State (Green theme) - triggers once jobs-grid-container has finished rendering widgets */
+body:has(#jobs-grid-container:not(:empty)) #dashboard-footer-status {
+    color: #34d399;
+    background-color: rgba(52, 211, 153, 0.1);
+    border: 1px solid rgba(52, 211, 153, 0.2);
+}
+body:has(#jobs-grid-container:not(:empty)) #dashboard-footer-status .status-init {
+    display: none;
+}
+body:has(#jobs-grid-container:not(:empty)) #dashboard-footer-status .status-ready {
+    display: inline;
+}
+
+/* Active Loading/Refreshing State (Orange/Amber theme) */
+body:has(#jobs-grid-container[data-dash-is-loading="true"]) #dashboard-footer-status,
+body:has(#files-modal-content[data-dash-is-loading="true"]) #dashboard-footer-status,
+body:has(#active-transfers-table-container[data-dash-is-loading="true"]) #dashboard-footer-status {
+    color: #fb923c !important;
+    background-color: rgba(251, 146, 60, 0.1) !important;
+    border-color: rgba(251, 146, 60, 0.2) !important;
+}
+
+/* Hide other states and display active loading text */
+body:has(#jobs-grid-container[data-dash-is-loading="true"]) #dashboard-footer-status .status-ready,
+body:has(#files-modal-content[data-dash-is-loading="true"]) #dashboard-footer-status .status-ready,
+body:has(#active-transfers-table-container[data-dash-is-loading="true"]) #dashboard-footer-status .status-ready,
+body:has(#jobs-grid-container[data-dash-is-loading="true"]) #dashboard-footer-status .status-init,
+body:has(#files-modal-content[data-dash-is-loading="true"]) #dashboard-footer-status .status-init,
+body:has(#active-transfers-table-container[data-dash-is-loading="true"]) #dashboard-footer-status .status-init {
+    display: none !important;
+}
+
+body:has(#jobs-grid-container[data-dash-is-loading="true"]) #dashboard-footer-status .status-loading-stats {
+    display: inline !important;
+}
+body:has(#files-modal-content[data-dash-is-loading="true"]) #dashboard-footer-status .status-loading-files {
+    display: inline !important;
+}
+body:has(#active-transfers-table-container[data-dash-is-loading="true"]) #dashboard-footer-status .status-loading-transfers {
+    display: inline !important;
+}
+
+/* Force Refresh Button fixed width and loading styles */
+#force-refresh-btn {
+    width: 135px !important;
+    text-align: center !important;
+}
+
+body:has(#jobs-grid-container[data-dash-is-loading="true"]) #force-refresh-btn {
+    background-color: #475569 !important; /* Grey / Slate */
+    opacity: 0.6 !important;
+    cursor: not-allowed !important;
+    pointer-events: none !important;
+    font-size: 0 !important;
+}
+
+body:has(#jobs-grid-container[data-dash-is-loading="true"]) #force-refresh-btn::after {
+    content: "Refreshing...";
+    font-size: 0.8rem !important;
+    font-weight: 600 !important;
+    color: #ffffff !important;
+}
+
+/* Scrollable Active Transfers grid panel with sticky headers */
+#active-transfers-table-container {
+    max-height: 440px;
+    overflow-y: auto;
+    position: relative;
+    border-radius: 6px;
+}
+
+#active-transfers-table-container th {
+    position: sticky;
+    top: 0;
+    z-index: 5;
 }

@@ -100,6 +100,7 @@ def run_job(job_id: int, db_path: str, migration_dir: str, source: str, destinat
     
     cmd = [
         "rclone", "copy",
+        "--transfers", "1",
         "--no-update-dir-modtime",
         "--no-update-modtime",
         "-M", "-P",
@@ -112,7 +113,7 @@ def run_job(job_id: int, db_path: str, migration_dir: str, source: str, destinat
         "--multi-thread-streams", "1",
         "-u",
         "--files-from", files_txt_path,
-        "--no-check-dest",
+        "--no-traverse",
         "--progress",
         "--stats-file-name-length", "200",
         "--stats-log-level", "DEBUG",

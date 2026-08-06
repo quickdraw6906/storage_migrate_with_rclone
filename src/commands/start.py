@@ -35,6 +35,9 @@ _interrupted = False
 def handle_start(args):
     global _interrupted
     _interrupted = False
+    if getattr(args, "keep_jobs", False) and getattr(args, "processes", None) is not None:
+        print("Error: Cannot specify both -k/--keep-jobs and -p/--processes.")
+        sys.exit(1)
     db_path = args.db_path
     conn = db.get_connection(db_path)
     
@@ -132,83 +135,153 @@ def handle_start(args):
     )
     is_resume = cursor.fetchone()[0] > 0
     
-    if is_resume:
-        print(f"Resuming existing migration ID {migration_id}...")
-        db.halt_uncompleted_old_jobs(conn, migration_id)
-        
-        # Archive files.txt lists for old jobs
-        cursor = conn.execute("SELECT id FROM job WHERE migration_id = ?", (migration_id,))
-        for job_row in cursor.fetchall():
-            jid = job_row['id']
-            job_dir = const.JOB_DIR_TEMPLATE.format(migration_dir=migration_dir, job_id=jid)
-            files_txt = os.path.join(job_dir, "files.txt")
-            if os.path.exists(files_txt):
-                ts = datetime_now_str(file_safe=True)
-                archive_dir = os.path.join(job_dir, "aborted")
-                os.makedirs(archive_dir, exist_ok=True)
-                archive_path = os.path.join(archive_dir, f"files.{ts}.txt")
-                shutil_move_safe(files_txt, archive_path, job_id=jid)
+    if is_resume or getattr(args, "keep_jobs", False) or getattr(args, "only", None) is not None:
+        if getattr(args, "keep_jobs", False) or getattr(args, "only", None) is not None:
+            print(f"Preparing to resume existing migration ID {migration_id}. Keeping existing jobs (could take a while if there are many files)...")
+            db.halt_uncompleted_old_jobs(conn, migration_id)
+            
+            # Archive files (copy.log, copy_errorlog.log, files.txt) for old jobs
+            ts = datetime_now_str(file_safe=True)
+            cursor = conn.execute("SELECT id FROM job WHERE migration_id = ?", (migration_id,))
+            for job_row in cursor.fetchall():
+                jid = job_row['id']
+                job_dir = const.JOB_DIR_TEMPLATE.format(migration_dir=migration_dir, job_id=jid)
+                aborted_dir = os.path.join(job_dir, "aborted")
                 
-        # Generate files-remaining.txt
-        print("Generating list of remaining files...")
-        remaining_files = conn.execute(
-            """
-            SELECT filepath FROM file
-            WHERE migration_id = ? AND id IN (
-                SELECT file_id FROM job_file
-                WHERE status != 'completed'
+                for filename in ["copy.log", "copy_errorlog.log", "files.txt"]:
+                    file_path = os.path.join(job_dir, filename)
+                    if os.path.exists(file_path):
+                        os.makedirs(aborted_dir, exist_ok=True)
+                        base, ext = os.path.splitext(filename)
+                        new_filename = f"{base}.{ts}{ext}"
+                        archive_path = os.path.join(aborted_dir, new_filename)
+                        shutil_move_safe(file_path, archive_path, job_id=jid)
+            
+            # Perform DB updates inside a transaction block
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                conn.execute(
+                    """
+                    UPDATE job_file 
+                    SET status = 'started',
+                        started_at = NULL,
+                        halted_at = NULL,
+                        failed_at = NULL,
+                        failed_reason = NULL,
+                        aborted_at = NULL,
+                        completed_at = NULL,
+                        updated_at = CURRENT_TIMESTAMP
+                    WHERE status != 'completed'
+                      AND job_id IN (SELECT id FROM job WHERE migration_id = ?)
+                    """,
+                    (migration_id,)
+                )
+                conn.execute(
+                    """
+                    UPDATE job 
+                    SET status = 'created',
+                        started_at = NULL,
+                        restarted_at = NULL,
+                        completed_at = NULL,
+                        halted_at = NULL,
+                        failed_at = NULL,
+                        failed_reason = NULL,
+                        aborted_at = NULL,
+                        tries = 0,
+                        updated_at = CURRENT_TIMESTAMP
+                    WHERE migration_id = ?
+                    """,
+                    (migration_id,)
+                )
+                conn.execute("COMMIT")
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+            
+            # Transition all created jobs to queued (like initial run)
+            print(f"Starting migration ID {migration_id} (reused jobs)...")
+            conn.execute(
+                "UPDATE job SET status = 'queued', updated_at = CURRENT_TIMESTAMP WHERE migration_id = ? AND status = 'created'",
+                (migration_id,)
             )
-            """,
-            (migration_id,)
-        ).fetchall()
-        
-        if not remaining_files:
-            print("All files have already been successfully completed.")
-            db.close_connection(conn)
-            return
+            db.reset_orphaned_jobs(conn, migration_id)
+        else:
+            print(f"Resuming existing migration ID {migration_id}...")
+            db.halt_uncompleted_old_jobs(conn, migration_id)
             
-        files_remaining_path = os.path.join(migration_dir, "files-remaining.txt")
-        with open(files_remaining_path, 'w', encoding='utf-8') as f:
-            for rf in remaining_files:
-                f.write(f"{rf['filepath']}\n")
+            # Archive files.txt lists for old jobs
+            cursor = conn.execute("SELECT id FROM job WHERE migration_id = ?", (migration_id,))
+            for job_row in cursor.fetchall():
+                jid = job_row['id']
+                job_dir = const.JOB_DIR_TEMPLATE.format(migration_dir=migration_dir, job_id=jid)
+                files_txt = os.path.join(job_dir, "files.txt")
+                if os.path.exists(files_txt):
+                    ts = datetime_now_str(file_safe=True)
+                    archive_dir = os.path.join(job_dir, "aborted")
+                    os.makedirs(archive_dir, exist_ok=True)
+                    archive_path = os.path.join(archive_dir, f"files.{ts}.txt")
+                    shutil_move_safe(files_txt, archive_path, job_id=jid)
+                    
+            # Generate files-remaining.txt
+            print("Generating list of remaining files...")
+            remaining_files = conn.execute(
+                """
+                SELECT filepath FROM file
+                WHERE migration_id = ? AND id IN (
+                    SELECT file_id FROM job_file
+                    WHERE status != 'completed'
+                )
+                """,
+                (migration_id,)
+            ).fetchall()
+            
+            if not remaining_files:
+                print("All files have already been successfully completed.")
+                db.close_connection(conn)
+                return
                 
-        # Re-partition remaining files into N new jobs
-        print(f"Re-partitioning remaining files into {args.processes} new jobs...")
-        assignments = db.get_bucket_assignments(conn, migration_id, args.processes, status_filter=['!=completed'])
-        
-        buckets = {}
-        for row in assignments:
-            b = row['bucket']
-            if b not in buckets:
-                buckets[b] = []
-            buckets[b].append((row['file_id'], row['basename'], row['path']))
+            files_remaining_path = os.path.join(migration_dir, "files-remaining.txt")
+            with open(files_remaining_path, 'w', encoding='utf-8') as f:
+                for rf in remaining_files:
+                    f.write(f"{rf['filepath']}\n")
+                    
+            # Re-partition remaining files into N new jobs
+            print(f"Re-partitioning remaining files into {args.processes} new jobs...")
+            assignments = db.get_bucket_assignments(conn, migration_id, args.processes, status_filter=['!=completed'])
             
-        new_jobs_info = []
-        for b_idx in range(args.processes):
-            files_in_bucket = buckets.get(b_idx, [])
-            if not files_in_bucket:
-                continue
+            buckets = {}
+            for row in assignments:
+                b = row['bucket']
+                if b not in buckets:
+                    buckets[b] = []
+                buckets[b].append((row['file_id'], row['basename'], row['path']))
                 
-            # Create new job row
-            new_job_id = db.insert_job(conn, migration_id, is_dryrun=0)
-            
-            # Create job_files mapping
-            job_files_rows = []
-            for file_id, basename, path in files_in_bucket:
-                filepath = os.path.join(path, basename) if path else basename
-                job_files_rows.append((new_job_id, file_id, filepath, filepath))
+            new_jobs_info = []
+            for b_idx in range(args.processes):
+                files_in_bucket = buckets.get(b_idx, [])
+                if not files_in_bucket:
+                    continue
+                    
+                # Create new job row
+                new_job_id = db.insert_job(conn, migration_id, is_dryrun=0)
                 
-            db.bulk_insert_job_files(conn, job_files_rows)
-            # Update status to queued directly
-            db.update_job(conn, new_job_id, status='queued')
-            new_jobs_info.append((new_job_id, len(job_files_rows)))
-            
-        print("Re-partitioning complete. New jobs are queued.")
-        print(f"Created {len(new_jobs_info)} new job(s):")
-        for new_job_id, count in new_jobs_info:
-            print(f"  - Job ID {new_job_id}: {count} file(s) added")
-        total_files_added = sum(count for _, count in new_jobs_info)
-        print(f"Total files added to new jobs: {total_files_added}")
+                # Create job_files mapping
+                job_files_rows = []
+                for file_id, basename, path in files_in_bucket:
+                    filepath = os.path.join(path, basename) if path else basename
+                    job_files_rows.append((new_job_id, file_id, filepath, filepath))
+                    
+                db.bulk_insert_job_files(conn, job_files_rows)
+                # Update status to queued directly
+                db.update_job(conn, new_job_id, status='queued')
+                new_jobs_info.append((new_job_id, len(job_files_rows)))
+                
+            print("Re-partitioning complete. New jobs are queued.")
+            print(f"Created {len(new_jobs_info)} new job(s):")
+            for new_job_id, count in new_jobs_info:
+                print(f"  - Job ID {new_job_id}: {count} file(s) added")
+            total_files_added = sum(count for _, count in new_jobs_info)
+            print(f"Total files added to new jobs: {total_files_added}")
     else:
         # Initial run: update all created jobs to queued
         print(f"Starting migration ID {migration_id}...")
@@ -217,6 +290,64 @@ def handle_start(args):
             (migration_id,)
         )
         db.reset_orphaned_jobs(conn, migration_id)
+        
+    if getattr(args, "only", None) is not None:
+        only_job_id = args.only
+        
+        # Verify the job ID exists and belongs to the current migration
+        cursor = conn.execute("SELECT migration_id FROM job WHERE id = ?", (only_job_id,))
+        row = cursor.fetchone()
+        if not row or row['migration_id'] != migration_id:
+            print(f"Error: Job ID {only_job_id} does not belong to the current migration ID {migration_id}.")
+            db.close_connection(conn)
+            sys.exit(1)
+            
+        # Mark all other jobs for this migration as halted
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            conn.execute(
+                """
+                UPDATE job_file
+                SET status = 'halted', halted_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP
+                WHERE completed_at IS NULL AND failed_at IS NULL AND status != 'halted'
+                  AND job_id IN (
+                      SELECT id FROM job 
+                      WHERE migration_id = ? AND id != ?
+                  )
+                """,
+                (migration_id, only_job_id)
+            )
+            conn.execute(
+                """
+                UPDATE job 
+                SET status = 'halted', halted_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP 
+                WHERE migration_id = ? AND id != ? AND status NOT IN ('completed', 'failed')
+                """,
+                (migration_id, only_job_id)
+            )
+            
+            # Ensure only_job_id itself is queued if it is not completed or failed
+            conn.execute(
+                """
+                UPDATE job
+                SET status = 'queued', halted_at = NULL, failed_at = NULL, aborted_at = NULL, updated_at = CURRENT_TIMESTAMP
+                WHERE id = ? AND status NOT IN ('completed', 'failed')
+                """,
+                (only_job_id,)
+            )
+            # Ensure the only job's uncompleted files are set to 'started' so they will be run
+            conn.execute(
+                """
+                UPDATE job_file
+                SET status = 'started', halted_at = NULL, failed_at = NULL, aborted_at = NULL, updated_at = CURRENT_TIMESTAMP
+                WHERE job_id = ? AND completed_at IS NULL AND failed_at IS NULL
+                """,
+                (only_job_id,)
+            )
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
         
     print("Jobs are queued. All job logs output to stdout by default. Use --tail-method to split panes (supported methods: cmux, tmux).")
     queued_jobs_list = db.get_queued_jobs(conn, migration_id)
@@ -269,6 +400,7 @@ def handle_start(args):
                 "--multi-thread-streams", "1",
                 "-u",
                 "--files-from", files_txt,
+                "--no-traverse",
                 source_path, dest_path
             ]
             cmd_str = " ".join(cmd)
@@ -411,7 +543,7 @@ def handle_start(args):
                     debug
                 )
                 active_futures[future] = job_id
-                log("INFO", job_id, "Spawned in process pool.")
+                log("DEBUG", job_id, "Spawned in process pool.")
                     
             # Transition migration status to monitoring if we are running jobs
             if active_futures:
@@ -471,28 +603,28 @@ def handle_start(args):
                     (migration_id,)
                 )
                 jobs_status = cursor_status.fetchall()
-                for js in jobs_status:
-                    jid = js['id']
-                    if session_job_ids and jid not in session_job_ids:
-                        continue
-                    jstatus = js['status']
-                    cursor_files = conn.execute(
-                        """
-                        SELECT 
-                            SUM(case when status = 'completed' then 1 else 0 end) as completed_count,
-                            SUM(case when status = 'failed' then 1 else 0 end) as failed_count,
-                            COUNT(*) as total_count
-                        FROM job_file
-                        WHERE job_id = ?
-                        """,
-                        (jid,)
-                    )
-                    file_stats = cursor_files.fetchone()
-                    completed_count = file_stats['completed_count'] or 0
-                    failed_count = file_stats['failed_count'] or 0
-                    total_count = file_stats['total_count'] or 0
-                    pct_complete = (completed_count / total_count * 100.0) if total_count > 0 else 0.0
-                    log("INFO", jid, f"{completed_count}/{total_count} ({pct_complete:.2f}%) completed, {failed_count} failed ({jstatus})")
+                # for js in jobs_status:
+                #     jid = js['id']
+                #     if session_job_ids and jid not in session_job_ids:
+                #         continue
+                #     jstatus = js['status']
+                #     cursor_files = conn.execute(
+                #         """
+                #         SELECT 
+                #             SUM(case when status = 'completed' then 1 else 0 end) as completed_count,
+                #             SUM(case when status = 'failed' then 1 else 0 end) as failed_count,
+                #             COUNT(*) as total_count
+                #         FROM job_file
+                #         WHERE job_id = ?
+                #         """,
+                #         (jid,)
+                #     )
+                #     file_stats = cursor_files.fetchone()
+                #     completed_count = file_stats['completed_count'] or 0
+                #     failed_count = file_stats['failed_count'] or 0
+                #     total_count = file_stats['total_count'] or 0
+                #     pct_complete = (completed_count / total_count * 100.0) if total_count > 0 else 0.0
+                #     #log("DEBUG", jid, f"{completed_count}/{total_count} ({pct_complete:.2f}%) completed, {failed_count} failed ({jstatus})")
             
         # If interrupted or halt semaphore detected, wait for graceful halt
         halt_sem = db.check_semaphore(conn, ["halt"])
@@ -687,15 +819,7 @@ def check_running_futures(conn, active_futures, migration_id, max_job_retries, e
                 tb = traceback.format_exc()
                 log("ERROR", job_id, f"Error executing job: {e}\n{tb}", file=sys.stderr)
                 db.update_job(conn, job_id, status='failed', failed_at=datetime_now_str(), failed_reason=f"{e}\n{tb}")
-        else:
-            # Check for stalls
-            # job_dir = const.JOB_DIR_TEMPLATE.format(migration_dir=migration_dir, job_id=job_id)
-            # log_path = os.path.join(job_dir, "copy.log")
-            # if os.path.exists(log_path):
-            #     mtime = os.path.getmtime(log_path)
-                # if time.time() - mtime > const.STALLED_JOB_THRESHOLD_SECONDS:
-                #     log("WARN", job_id, "copy.log has stalled for > 5 minutes.")
-            pass
+
                     
     # Clean completed futures
     for f in done_futures:

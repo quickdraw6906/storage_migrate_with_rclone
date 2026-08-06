@@ -627,6 +627,122 @@ if __name__ == "__main__":
             
         conn.close()
 
+    def test_resume_migration_keep_jobs(self):
+        # 1. Initialize migration
+        args_init = Namespace(
+            db_path=self.db_path,
+            source="dropbox",
+            destination="drive",
+            master_file_list=self.master_list,
+            processes=2,
+            verbose=False,
+            max_job_retries=1,
+            force=False
+        )
+        handle_init(args_init)
+        
+        # 2. Simulate that a job was already run and failed, and verify job directories exist
+        conn = get_connection(self.db_path)
+        cursor = conn.execute("SELECT id FROM job")
+        job_ids = [row['id'] for row in cursor.fetchall()]
+        self.assertEqual(len(job_ids), 2)
+        
+        active = get_active_migration(conn)
+        migration_dir = active['log_dir']
+        
+        # Setup files in job 1 directory
+        job_dir = f"{migration_dir}/jobs/job_1"
+        os.makedirs(job_dir, exist_ok=True)
+        copy_log = os.path.join(job_dir, "copy.log")
+        copy_errorlog = os.path.join(job_dir, "copy_errorlog.log")
+        files_txt = os.path.join(job_dir, "files.txt")
+        
+        with open(copy_log, 'w') as f:
+            f.write("mock copy.log content")
+        with open(copy_errorlog, 'w') as f:
+            f.write("mock copy_errorlog.log content")
+        with open(files_txt, 'w') as f:
+            f.write("mock files.txt content")
+            
+        # Let's set job 1 to 'failed' and job 2 to 'completed'
+        conn.execute("UPDATE job SET status = 'failed' WHERE id = 1")
+        conn.execute("UPDATE job SET status = 'completed' WHERE id = 2")
+        # In job_file, set job 1 files to 'failed' and job 2 files to 'completed'
+        conn.execute("UPDATE job_file SET status = 'failed' WHERE job_id = 1")
+        conn.execute("UPDATE job_file SET status = 'completed' WHERE job_id = 2")
+        conn.commit()
+        conn.close()
+        
+        # 3. Resume the migration with handle_start with keep_jobs=True in dry run mode
+        args_start = Namespace(
+            db_path=self.db_path,
+            processes=None,
+            retries=1,
+            is_dry_run=True,
+            tail_method=None,
+            keep_jobs=True,
+            command="resume"
+        )
+        # Mock stdin to avoid prompt block
+        with patch('sys.stdin.isatty', return_value=False):
+            handle_start(args_start)
+            
+        # 4. Verify results
+        conn = get_connection(self.db_path)
+        # Verify no new jobs were created (still only job 1 and 2)
+        cursor = conn.execute("SELECT COUNT(*) FROM job")
+        self.assertEqual(cursor.fetchone()[0], 2)
+        
+        # Verify status of job rows
+        # In dry run mode, they are moved to 'queued', since we set them to 'created'
+        cursor = conn.execute("SELECT id, status, is_dryrun FROM job ORDER BY id")
+        jobs = cursor.fetchall()
+        self.assertEqual(jobs[0]['status'], 'queued')
+        self.assertEqual(jobs[0]['is_dryrun'], 1)
+        self.assertEqual(jobs[1]['status'], 'queued')
+        self.assertEqual(jobs[1]['is_dryrun'], 1)
+        
+        # Verify job_file statuses
+        # The uncompleted ones (job 1 files) should be updated to 'started'
+        cursor = conn.execute("SELECT status FROM job_file WHERE job_id = 1")
+        for row in cursor.fetchall():
+            self.assertEqual(row['status'], 'started')
+            
+        # The completed ones (job 2 files) should remain 'completed'
+        cursor = conn.execute("SELECT status FROM job_file WHERE job_id = 2")
+        for row in cursor.fetchall():
+            self.assertEqual(row['status'], 'completed')
+            
+        conn.close()
+        
+        # Verify files were archived under job_1/aborted/
+        aborted_dir = os.path.join(job_dir, "aborted")
+        self.assertTrue(os.path.exists(aborted_dir))
+        aborted_files = os.listdir(aborted_dir)
+        # There should be 3 files, each having the timestamp and original name
+        self.assertEqual(len(aborted_files), 3)
+        
+        # Verify filenames match pattern base.<timestamp>.ext
+        import re
+        for f in aborted_files:
+            self.assertTrue(re.match(r"^(copy|copy_errorlog|files)\.\d{8}T\d{6}\.(log|txt)$", f), f"Mismatched archive filename: {f}")
+
+    def test_resume_migration_keep_jobs_and_processes_error(self):
+        # Call handle_start with both keep_jobs=True and processes=2
+        args_start = Namespace(
+            db_path=self.db_path,
+            processes=2,
+            retries=1,
+            is_dry_run=True,
+            tail_method=None,
+            keep_jobs=True,
+            command="resume"
+        )
+        # It should exit with code 1
+        with self.assertRaises(SystemExit) as cm:
+            handle_start(args_start)
+        self.assertEqual(cm.exception.code, 1)
+
     def test_log_format(self):
         import io
         from src.utils import log

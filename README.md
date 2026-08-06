@@ -100,6 +100,13 @@ The tool is executed using `src/migrate.py`. The globally available parameters a
 python3 -m src.migrate [subcommand] [arguments]
 ```
 
+**Global Options:**
+- `-v`, `--verbose`: Enable verbose output (e.g. print rclone commands).
+- `-d`, `--debug`: Enable debug database logging (e.g. print SQLite queries with values).
+- `--db-path <path>`: Custom path to the SQLite database file (defaults to `cloud_files_migration.sqlite` or config setting).
+
+---
+
 ### 1. Initialize a Migration (`init`)
 
 Sets up a new migration run. If the SQLite database does not exist, it will be automatically created from `setup/database_cre.sql`.
@@ -144,6 +151,8 @@ python3 -m src.migrate start --processes 4 --retries 3 --tail-method cmux
 - `--retries`: Retry count passed to individual `rclone copy` commands. Default: `3`.
 - `--is-dry-run`: Runs the orchestration framework without invoking rclone transfers. Spawns, lists commands, and queues jobs.
 - `--tail-method`: Real-time window/pane split monitoring method (`cmux` | `tmux`). All jobs output to stdout by default.
+- `--keep-jobs`, `-k`: Keeps existing jobs on resume (resets their status to created) instead of re-partitioning remaining files into new jobs.
+- `--only`, `-o`: The only job ID to start. When specified, all other uncompleted/non-failed jobs belonging to the active migration are marked as `halted`.
 
 **Auto-Resume Mode:**
 If an uncompleted, active migration is found, calling `start` resumes it automatically:
@@ -205,13 +214,43 @@ Triggers an asynchronous halt. Spawning processes scan for the halt semaphores d
 
 ---
 
-### 6. Abort Migration (`abort`)
+### 6. Abort Migration (`abort` / `cancel`)
 
 Aborts the active migration run immediately. Updates migration-level status to `failed` (Reason: `Aborted by user`), flags jobs, and registers abort timestamps.
 
 ```bash
 python3 -m src.migrate abort
 ```
+
+---
+
+### 7. Detailed Status Report (`show`)
+
+Displays a formatted, detailed summary of files completed, remaining, and failed, along with their cumulative sizes and a breakdown of job statuses.
+
+```bash
+python3 -m src.migrate show
+```
+
+---
+
+### 8. Interactive Dashboard (`dashboard` / `dash` / `ui`)
+
+Launches a local web service running a Dash application for real-time visual monitoring of migration stats, throughput charts, and log content.
+
+```bash
+python3 -m src.migrate dashboard --host 127.0.0.1 --port 8050
+```
+
+**Parameters:**
+- `--host`: Host address to bind the web server. Default: `127.0.0.1`.
+- `--port`: Port to listen on. Default: `8050`.
+
+**Visualizing Progress:**
+The dashboard automatically fetches data and stats from `cloud_files_migration.sqlite`, showing:
+- Active throughput charts and dynamic ETAs.
+- Overall file/byte progress bar & completion statistics.
+- Interactive job selectors to view real-time rclone transfer logs and file list distributions.
 
 ---
 
@@ -232,6 +271,23 @@ jobs/job_{job_id}/
 └── aborted/                # Archived file lists from previous resumes
     └── files.{timestamp}.txt
 ```
+
+---
+
+## Configuration (`config.yaml`)
+
+You can create a `config.yaml` file in the project root to override default behaviors without changing source files. A simple built-in parser is utilized if the Python `yaml` module is not installed.
+
+Supported parameters:
+- `DB_FILE`: Name of the SQLite database file. Default: `cloud_files_migration.sqlite`.
+- `METRIC_GENERATE_INTERVAL_SECONDS`: Seconds between calculating throughput metrics. Default: `30`.
+- `LOG_SQL_LONG_WRITE_THRESHOLD_MS`: Time threshold before logging slow SQL write transactions. Default: `500`.
+- `DEFAULT_RETRIES`: Number of retries passed to `rclone` commands. Default: `3`.
+- `DEFAULT_PROCESSES`: Concurrency cap for jobs. Default: `1`.
+- `DEFAULT_MAX_JOB_RETRIES`: Maximum execution attempts for a failing job. Default: `10`.
+- `SIGINT_GRACEFUL_SHUTDOWN_SECONDS`: Buffer duration before terminating processes on interrupt. Default: `30`.
+- `STALLED_JOB_THRESHOLD_SECONDS`: Period of log inactivity before a job is considered stalled. Default: `300` (5 mins).
+- `RCLONE_LOG_LEVEL`: Verbosity for `rclone` (e.g. `INFO`, `DEBUG`). Default: `INFO`.
 
 ---
 

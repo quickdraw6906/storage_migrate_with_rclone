@@ -29,8 +29,8 @@ STALLED_JOB_THRESHOLD_SECONDS: 300
 DB_RETRY_BASE_MS: 50
 DB_RETRY_MAX_ATTEMPTS: 0
 
-# Rclone log levels
-RCLONE_LOG_LEVEL: "INFO"
+# Rclone log levels (Dashboard uses DEBUG)
+RCLONE_LOG_LEVEL: "DEBUG"
 RCLONE_STATS_LEVEL: "DEBUG"
 
 # Monitoring loop settings
